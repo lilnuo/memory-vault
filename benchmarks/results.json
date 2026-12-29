@@ -1,0 +1,89 @@
+{
+  "python_version": "3.12.10",
+  "startup": {
+    "vault_total": 30,
+    "v1.0": {
+      "memories_surfaced": 12,
+      "chars": 1707,
+      "est_tokens": 948,
+      "chars_per_memory": 142.2
+    },
+    "v1.1_to_v1.3": {
+      "memories_surfaced": 24,
+      "pinned_full": 4,
+      "indexed_compact": 20,
+      "chars": 2062,
+      "est_tokens": 1146,
+      "chars_per_memory": 85.9
+    }
+  },
+  "pre_invocation_recall": {
+    "generic_queries_count": 10,
+    "domain_queries_count": 8,
+    "v1.0_to_v1.2_early": {
+      "false_positives": 8,
+      "fpr_pct": 80.0,
+      "wasted_chars_on_generic": 5003,
+      "wasted_est_tokens": 2779,
+      "true_positives": 8,
+      "tpr_pct": 100.0
+    },
+    "v1.3": {
+      "false_positives": 0,
+      "fpr_pct": 0.0,
+      "wasted_chars_on_generic": 0,
+      "wasted_est_tokens": 0,
+      "true_positives": 8,
+      "tpr_pct": 100.0
+    }
+  },
+  "reliability": {
+    "v1.0_v1.1": {
+      "compaction_sync": false,
+      "tombstone_anti_resurrection": false,
+      "sidecar_ui": false
+    },
+    "v1.2": {
+      "compaction_sync": true,
+      "tombstone_anti_resurrection": true,
+      "sidecar_ui": true
+    },
+    "v1.3": {
+      "compaction_sync": true,
+      "tombstone_anti_resurrection": true,
+      "sidecar_ui": true,
+      "observation_pool": true
+    }
+  },
+  "preference_learning": {
+    "oneoff_instructions_tested": 5,
+    "recurring_paraphrased_prefs_tested": 3,
+    "explicit_remember_tested": 1,
+    "v1.0_manual_only": {
+      "oneoff_false_saves": 0,
+      "cross_session_auto_learned": 0,
+      "explicit_auto_saved": 0,
+      "duplicate_rows": 0
+    },
+    "v1.1_v1.2_single_turn": {
+      "oneoff_false_saves": 4,
+      "oneoff_leak_rate_pct": 80.0,
+      "total_pref_rows_written": 5,
+      "paraphrase_dedup": false
+    },
+    "v1.3_observation_pool": {
+      "oneoff_false_saves": 0,
+      "oneoff_leak_rate_pct": 0.0,
+      "cross_session_paraphrases_promoted": 3,
+      "explicit_auto_saved": 0,
+      "total_pref_rows_written": 3,
+      "duplicate_rows": 0,
+      "paraphrase_dedup": true
+    }
+  },
+  "hook_latency_ms_median": {
+    "SessionStart": 103.7,
+    "PreInvocation": 103.0,
+    "Stop_async_detach": 72.3
+  }
+}

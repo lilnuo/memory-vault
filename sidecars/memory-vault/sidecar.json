@@ -1,0 +1,26 @@
+{
+  "command": "python3",
+  "args": [
+    "server.py"
+  ],
+  "env": {
+    "MEMORY_VAULT_VERSION": "1.3.0"
+  },
+  "restart_policy": "always",
+  "display_name": "Memory Vault",
+  "description": "Local cross-conversation memory console for preferences, pitfalls, and decisions.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Memory Vault",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Memory Vault"
+      }
+    ]
+  }
+}

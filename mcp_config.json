@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "store": {
+      "command": "python3",
+      "args": ["/Users/lilinuo/.gemini/config/plugins/memory-vault/server/mcp_server.py"]
+    }
+  }
+}
