@@ -1,5 +1,30 @@
 {
   "python_version": "3.12.10",
+  "pitfall_capture": {
+    "corpus": {
+      "good": 4,
+      "junk": 6,
+      "duplicate_of_curated": 1
+    },
+    "v1.3.0": {
+      "good_captured": 4,
+      "junk_captured": 6,
+      "duplicates_captured": 1,
+      "precision_pct": 36.4,
+      "auto_entries_in_startup_index": 11,
+      "stray_home_git_scope": "/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home"
+    },
+    "v1.3.1": {
+      "good_captured": 4,
+      "junk_captured": 0,
+      "duplicates_captured": 0,
+      "precision_pct": 100.0,
+      "auto_entries_in_startup_index": 0,
+      "stray_home_git_scope": "/private/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home"
+    },
+    "fake_home": "/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home",
+    "tombstone_replay_blocked": true
+  },
   "startup": {
     "vault_total": 30,
     "v1.0": {
@@ -12,9 +37,9 @@
       "memories_surfaced": 24,
       "pinned_full": 4,
       "indexed_compact": 20,
-      "chars": 2062,
-      "est_tokens": 1146,
-      "chars_per_memory": 85.9
+      "chars": 1983,
+      "est_tokens": 1102,
+      "chars_per_memory": 82.6
     }
   },
   "pre_invocation_recall": {
@@ -82,8 +107,8 @@
     }
   },
   "hook_latency_ms_median": {
-    "SessionStart": 103.7,
-    "PreInvocation": 103.0,
-    "Stop_async_detach": 72.3
+    "SessionStart": 96.3,
+    "PreInvocation": 103.7,
+    "Stop_async_detach": 68.6
   }
 }

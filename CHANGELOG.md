@@ -2,6 +2,20 @@
 
 All notable changes to **Memory Vault** are documented here, along with quantitative trade-offs tracked in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
+## [v1.3.1] — Scope Isolation, Auto-Pitfall Quality & Sidecar Hardening
+- **Scope isolation**: `resolve_git_root` never treats `$HOME` as a project root and never climbs above it. A stray `~/.git` (dotfiles repo / accidental `git init`) previously collapsed every project under `$HOME` into one shared scope. Existing `$HOME`-scoped rows are migrated to `global` on startup.
+- **Auto-captured pitfall quality (`hooks/bg_collect.py`)**:
+  - The symptom must be a genuine error line (no fallback to the last output line); `diff`/`grep`/`rg`/`cmp`/`test` exit code 1 is no longer treated as a failure. Commands are now taken from the transcript's tool calls (the old `Command:` regex never matched real transcripts).
+  - The "fix" is distilled from reply sentences that state a cause or a concrete change (`根因/是因为/改用/绕过/...`), instead of blindly storing the reply's first two lines (usually chatter). Bare claims like "已修复" no longer qualify.
+  - Skips capture when the key already exists (never overwrites a promoted/edited entry) or a curated pitfall already documents the same symptom.
+  - Auto pitfalls are stored at `★2`: still recalled by `PreInvocation`/`memory_search` on relevance, but never injected at `SessionStart`.
+- **Collector robustness**: reads whole lines only (a trailing line still being written is no longer skipped-and-lost; lines >256 KiB are no longer split), defers an incomplete trailing turn to the next run, and serializes concurrent Stop hooks with an `flock` so `collector_state.json` cannot lose updates.
+- **Startup bundle ranking**: project scope is now a score bonus instead of an absolute tier, so a project `★3` can no longer outrank a global `★4`; candidate pool widened 60 → 200 so global `★5` redlines can't be crowded out by large projects; auto-captured entries never enter the startup index.
+- **SQLite connections are now actually closed** (`sqlite3.Connection.__exit__` only commits) and rolled back on error.
+- **MCP `memory_export_markdown`**: a scope-filtered export without `output_path` no longer overwrites the full `MEMORIES.md` mirror with a subset.
+- **Sidecar hardening**: rejects non-loopback `Host` headers (DNS-rebinding could read `/`, which embeds the UI token) and requires `Content-Type: application/json` on mutations (blocks cross-site "simple request" CSRF when no token is configured).
+- **Tests & benchmark**: added `tests/test_v131.py` (20 stdlib-unittest regression tests, Python 3.9 + 3.12) and benchmark Suite 6 (auto-pitfall precision 36.4% → 100% on a labeled corpus; startup-index pollution 11 → 0). Tombstone metric is now measured instead of hard-coded.
+
 ## [v1.3.0] — Cross-Session Observation Pool & Context-Aware Recall Gating
 - **Two-Stage Preference Learning (`observations` table + `lib/facets.py`)**:
   - Added SQLite `observations` staging pool (`0` prompt token cost while observing) so implicit preferences are no longer promoted from a single turn.

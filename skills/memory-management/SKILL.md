@@ -29,6 +29,7 @@ When asked to organize or clean up memories:
    - `★5`: Strictly core redlines / universal preferences (injected in full at `SessionStart`).
    - `★4`: High-value preferences & frequent pitfalls (injected as compact 1-line index at `SessionStart`).
    - `★3`: Specialized pitfalls (auto-recalled dynamically via `PreInvocation` / `memory_search`).
+   - `★2`: Raw `auto-captured` pitfalls from the background collector — never injected at `SessionStart`; recalled only on concrete relevance. Promote good ones (rewrite key/wording, raise to `★3`/`★4`) and delete the rest.
 5. **Stale noise**: Flag old entries with `hit_count == 0` that look like one-off instructions and confirm with the user before deleting.
 
 ## 3. Markdown Mirror & Export

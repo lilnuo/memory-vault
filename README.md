@@ -1,4 +1,4 @@
-# Memory Vault (`v1.3.0`)
+# Memory Vault (`v1.3.1`)
 
 Local, zero-dependency cross-conversation memory plugin for **Google Antigravity**, built to quietly learn your **preferences**, **pitfalls**, and **decisions** across dialogs — backed by controlled version benchmarks and a pure-Python Sidecar UI panel.
 
@@ -22,3 +22,4 @@ chmod +x ./install.sh && ./install.sh
 - Full release history: [CHANGELOG.md](./CHANGELOG.md)
 - Controlled-variable data comparison (`v1.0` → `v1.3`): [benchmarks/RESULTS.md](./benchmarks/RESULTS.md)
 - Re-run benchmarks locally: `python3 benchmarks/eval_versions.py`
+- Run regression tests (Python 3.9+): `python3 -m unittest discover -s tests -v`

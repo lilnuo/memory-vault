@@ -26,8 +26,9 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 
 from lib.store import MemoryStore, VALID_CATEGORIES  # noqa: E402
 
-VERSION = os.environ.get("MEMORY_VAULT_VERSION", "1.3.0")
+VERSION = os.environ.get("MEMORY_VAULT_VERSION", "1.3.1")
 MAX_BODY_BYTES = 256 * 1024
+ALLOWED_HOSTNAMES = {"127.0.0.1", "localhost", "[::1]"}
 
 
 def _find_preload_js() -> str:
@@ -283,6 +284,7 @@ def _render_html(token: str) -> str:
         const next = Object.assign({{}}, opts);
         next.headers = Object.assign({{}}, (opts && opts.headers) || {{}});
         if (UI_TOKEN) next.headers['x-sidecar-token'] = UI_TOKEN;
+        if (next.method && next.method !== 'GET' && !next.headers['Content-Type']) next.headers['Content-Type'] = 'application/json';
         const res = await fetch(path, next);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
@@ -721,14 +723,39 @@ def create_server(port: int = 0, token: str = "", db_path: Optional[Path] = None
                 provided = (qs.get("token") or [""])[0].strip()
             return hmac.compare_digest(provided.encode("utf-8"), token.encode("utf-8"))
 
+        def _host_allowed(self) -> bool:
+            """Reject DNS-rebinding: a hostile page resolving its own domain to 127.0.0.1 would
+            otherwise be same-origin with us and could read `/` (which embeds the UI token)."""
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True  # HTTP/1.0 clients; browsers always send Host
+            if host.startswith("["):
+                hostname = host[: host.find("]") + 1]
+            else:
+                hostname = host.rsplit(":", 1)[0] if ":" in host else host
+            return hostname in ALLOWED_HOSTNAMES
+
         def _dispatch(self, method: str) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
 
+            if not self._host_allowed():
+                self._send_json(403, {"error": "Forbidden host"})
+                return
+
             if not self._is_authorized(parsed):
                 self._send_json(401, {"error": "Unauthorized"})
                 return
+
+            # CSRF guard: cross-site forms/fetches can only send "simple" requests without a
+            # preflight. Requiring a JSON content type (or a custom header) on mutations forces
+            # a CORS preflight, which this server never approves.
+            if method in ("POST", "DELETE"):
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json" and not self.headers.get("x-sidecar-token"):
+                    self._send_json(415, {"error": "Mutations require Content-Type: application/json"})
+                    return
 
             try:
                 if method == "GET" and path == "/healthz":

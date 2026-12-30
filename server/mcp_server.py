@@ -13,7 +13,7 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 from lib.store import MemoryStore, VALID_CATEGORIES  # noqa: E402
 
 SERVER_NAME = "memory-vault"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.3.1"
 SUPPORTED_PROTOCOL_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 
 TOOLS: List[Dict[str, Any]] = [
@@ -409,7 +409,12 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
         out_path: Optional[Path] = None
         if args.get("write_file", True):
             custom = args.get("output_path")
-            out_path = Path(custom) if custom else store.mirror_path
+            if custom:
+                out_path = Path(custom)
+            elif not scopes:
+                out_path = store.mirror_path
+            # A scope-filtered export must never overwrite the full MEMORIES.md mirror;
+            # without an explicit output_path it is returned inline only.
         md, saved = store.export_markdown(
             scopes=scopes,
             include_global=bool(args.get("include_global", True)),

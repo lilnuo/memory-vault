@@ -5,9 +5,10 @@ import math
 import os
 import re
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 VALID_CATEGORIES = ("preference", "pitfall", "decision", "context")
 
@@ -93,11 +94,26 @@ def neutralize_for_injection(text: str) -> str:
     return cleaned.strip()
 
 
+def _home_dir() -> Optional[Path]:
+    try:
+        return Path.home().resolve()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def resolve_git_root(path: Path) -> Path:
-    """Resolve a path to its Git repository root (including worktrees -> main repo root)."""
+    """Resolve a path to its Git repository root (including worktrees -> main repo root).
+
+    The user's home directory is never treated as a project root: a stray `~/.git`
+    (e.g. a dotfiles repo or an accidental `git init`) would otherwise collapse every
+    project under $HOME into a single scope. The search also never climbs above $HOME.
+    """
     resolved = path.expanduser().resolve()
     start = resolved if resolved.is_dir() else resolved.parent
+    home = _home_dir()
     for candidate in (start, *start.parents):
+        if home is not None and candidate == home:
+            break
         git_marker = candidate / ".git"
         if git_marker.is_dir():
             return candidate
@@ -242,13 +258,22 @@ class MemoryStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection, commit on success / rollback on error, and always close it.
+
+        (`sqlite3.Connection.__exit__` only commits; it never closes the connection.)
+        """
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -308,6 +333,12 @@ class MemoryStore:
                 );
                 """
             )
+            # v1.3.1 migration: entries scoped to $HOME came from the stray-`~/.git` scope
+            # collapse and were effectively shared across all projects -> make that explicit.
+            home = _home_dir()
+            if home is not None:
+                conn.execute("UPDATE memories SET scope = 'global' WHERE scope = ?", (str(home),))
+                conn.execute("UPDATE observations SET scope = 'global' WHERE scope = ?", (str(home),))
 
     def _sync_fts(
         self,
@@ -997,11 +1028,13 @@ class MemoryStore:
         max_index: int = 20,
         max_chars: int = 2200,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        # Fetch generously: list_memories orders project-scoped rows first, so a small limit
+        # could silently drop global ★5 redlines once a project accumulates many entries.
         candidates = self.list_memories(
             scopes=scopes,
             include_global=True,
             min_importance=3,
-            limit=60,
+            limit=200,
         )
         now_dt = datetime.now(timezone.utc)
         cat_order = {"preference": 0, "pitfall": 1, "decision": 2, "context": 3}
@@ -1009,18 +1042,26 @@ class MemoryStore:
         def sort_key(m: Dict[str, Any]) -> Tuple[Any, ...]:
             age = _days_since(m["last_accessed_at"] or m["updated_at"], now_dt)
             decay = 1.0 / (1.0 + age / 90.0)
-            score = m["importance"] * 2.0 + decay + min(1.0, math.log1p(m["hit_count"]) * 0.3)
-            return (
-                0 if m["scope"] != "global" else 1,
-                cat_order.get(m["category"], 9),
-                -score,
+            # Project scope is a bonus, not an absolute tier: importance must dominate so a
+            # project ★3 never outranks a global ★4 (2.0 per star > 1.0 scope bonus).
+            scope_bonus = 1.0 if m["scope"] != "global" else 0.0
+            score = (
+                m["importance"] * 2.0
+                + scope_bonus
+                + decay
+                + min(1.0, math.log1p(m["hit_count"]) * 0.3)
             )
+            return (-score, cat_order.get(m["category"], 9), -int(m["id"]))
+
+        def is_auto(m: Dict[str, Any]) -> bool:
+            return "auto-captured" in (m.get("tags") or [])
 
         pinned_pool = sorted([m for m in candidates if m["importance"] >= 5], key=sort_key)
         index_pool = sorted(
             [
                 m for m in candidates
-                if m["importance"] == 4 or (m["importance"] == 3 and m["scope"] != "global")
+                if m["importance"] == 4
+                or (m["importance"] == 3 and m["scope"] != "global" and not is_auto(m))
             ],
             key=sort_key,
         )

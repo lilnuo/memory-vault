@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Controlled-variable benchmark comparing Memory Vault v1.0 -> v1.1 -> v1.2 -> v1.3.
+"""Controlled-variable benchmark comparing Memory Vault v1.0 -> v1.1 -> v1.2 -> v1.3 -> v1.3.1.
 
 Runs identical corpora, query sets, compaction events, tombstone replays, and multi-session
 transcripts across each version's retrieval and collection logic to quantify trade-offs.
@@ -21,6 +21,7 @@ from typing import Any, Dict, List
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from benchmarks.pitfall_suite import run_pitfall_suite  # noqa: E402
 from hooks.bg_collect import process_transcript  # noqa: E402
 from hooks.pre_invocation import _is_contextually_relevant  # noqa: E402
 from lib.store import (  # noqa: E402
@@ -413,14 +414,18 @@ def run_benchmark() -> Dict[str, Any]:
             )
             stop_times.append((time.monotonic() - t0) * 1000)
 
+        pitfall_metrics = run_pitfall_suite(tmp_p)
+        tomb_ok = pitfall_metrics["tombstone_replay_blocked"]
+
         return {
             "python_version": sys.version.split()[0],
+            "pitfall_capture": pitfall_metrics,
             "startup": startup_metrics,
             "pre_invocation_recall": recall_metrics,
             "reliability": {
                 "v1.0_v1.1": {"compaction_sync": False, "tombstone_anti_resurrection": False, "sidecar_ui": False},
-                "v1.2": {"compaction_sync": v12_v13_compaction_recovered, "tombstone_anti_resurrection": True, "sidecar_ui": True},
-                "v1.3": {"compaction_sync": v12_v13_compaction_recovered, "tombstone_anti_resurrection": True, "sidecar_ui": True, "observation_pool": True},
+                "v1.2": {"compaction_sync": v12_v13_compaction_recovered, "tombstone_anti_resurrection": tomb_ok, "sidecar_ui": True},
+                "v1.3": {"compaction_sync": v12_v13_compaction_recovered, "tombstone_anti_resurrection": tomb_ok, "sidecar_ui": True, "observation_pool": True},
             },
             "preference_learning": learning_metrics,
             "hook_latency_ms_median": {
@@ -436,6 +441,11 @@ def render_markdown(data: Dict[str, Any]) -> str:
     rc = data["pre_invocation_recall"]
     pl = data["preference_learning"]
     lat = data["hook_latency_ms_median"]
+    pc = data["pitfall_capture"]
+    o, n = pc["v1.3.0"], pc["v1.3.1"]
+    home_label = "~ (伪 home)"
+    old_scope = home_label if o["stray_home_git_scope"] == pc["fake_home"] else o["stray_home_git_scope"]
+    new_scope = home_label if n["stray_home_git_scope"] == pc["fake_home"] else "项目目录本身"
 
     return f"""# Memory Vault 版本迭代控制变量数据对比
 
@@ -464,6 +474,20 @@ def render_markdown(data: Dict[str, Any]) -> str:
 | `SessionStart` | **{lat['SessionStart']} ms** |
 | `PreInvocation`（命中检索） | **{lat['PreInvocation']} ms** |
 | `Stop`（异步分离后台采集） | **{lat['Stop_async_detach']} ms** |
+
+## 3. v1.3.0 → v1.3.1 自动踩坑采集质量（控制变量）
+
+> 语料：{pc['corpus']['good']} 条真实"报错 → 恢复 → 给出根因"轮次 + {pc['corpus']['junk']} 条垃圾轮次（复刻线上库里真实出现过的闲聊式"处理记录"、`diff`/`grep` exit 1 误判、无报错行）+ {pc['corpus']['duplicate_of_curated']} 条与人工踩坑重复的轮次。
+
+| 指标 | v1.3.0 | v1.3.1 |
+| :--- | :---: | :---: |
+| 有效踩坑捕获（越高越好） | {o['good_captured']}/{pc['corpus']['good']} | **{n['good_captured']}/{pc['corpus']['good']}** |
+| 垃圾条目入库（越低越好） | {o['junk_captured']}/{pc['corpus']['junk']} | **{n['junk_captured']}/{pc['corpus']['junk']}** |
+| 与人工踩坑重复入库（越低越好） | {o['duplicates_captured']}/{pc['corpus']['duplicate_of_curated']} | **{n['duplicates_captured']}/{pc['corpus']['duplicate_of_curated']}** |
+| 入库精确率 | {o['precision_pct']}% | **{n['precision_pct']}%** |
+| 自动条目挤进 SessionStart 目录（越低越好） | {o['auto_entries_in_startup_index']} | **{n['auto_entries_in_startup_index']}** |
+| `~/.git` 误建时 `~/Desktop/game` 的归属 scope | {old_scope} | **{new_scope}** |
+| 删后防复生墓碑（实测） | — | {'✅' if pc['tombstone_replay_blocked'] else '❌'} |
 """
 
 
