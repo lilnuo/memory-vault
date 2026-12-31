@@ -11,7 +11,7 @@ from typing import Any, Dict, Iterator, Optional
 from memory_vault.logger import log_event
 from memory_vault.tokenizer import resolve_effective_home, tokenize_for_index
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def sync_fts(
@@ -81,6 +81,10 @@ def row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "updated_at": row["updated_at"],
         "last_accessed_at": row["last_accessed_at"],
         "archived_at": row["archived_at"] if "archived_at" in keys else None,
+        "protected": bool(row["protected"]) if "protected" in keys else False,
+        "source_doc": (row["source_doc"] or "") if "source_doc" in keys else "",
+        "revision": (row["revision"] or "") if "revision" in keys else "",
+        "idempotency_key": (row["idempotency_key"] or "") if "idempotency_key" in keys else "",
     }
 
 
@@ -142,7 +146,11 @@ def _create_base_tables(conn: sqlite3.Connection) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             last_accessed_at TEXT,
-            archived_at TEXT
+            archived_at TEXT,
+            protected INTEGER NOT NULL DEFAULT 0,
+            source_doc TEXT NOT NULL DEFAULT '',
+            revision TEXT NOT NULL DEFAULT '',
+            idempotency_key TEXT
         )
         """
     )
@@ -229,9 +237,27 @@ def init_schema(db_path: Path) -> None:
                     conn.execute("ALTER TABLE memories ADD COLUMN evidence TEXT NOT NULL DEFAULT ''")
                 if "archived_at" not in existing_cols:
                     conn.execute("ALTER TABLE memories ADD COLUMN archived_at TEXT")
+                # v5 migrations: write-protection, bidirectional provenance, idempotency key
+                if "protected" not in existing_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN protected INTEGER NOT NULL DEFAULT 0")
+                if "source_doc" not in existing_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN source_doc TEXT NOT NULL DEFAULT ''")
+                if "revision" not in existing_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+                if "idempotency_key" not in existing_cols:
+                    conn.execute("ALTER TABLE memories ADD COLUMN idempotency_key TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_memories_archived "
                     "ON memories(archived_at, importance DESC, updated_at DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_memories_source_doc "
+                    "ON memories(source_doc, revision)"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_memories_idempotency_key "
+                    "ON memories(idempotency_key) "
+                    "WHERE idempotency_key IS NOT NULL AND idempotency_key != ''"
                 )
 
                 # v1.3.1 idempotent hygiene: migrate stray $HOME-scoped entries to 'global'.
