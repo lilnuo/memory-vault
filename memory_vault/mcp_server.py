@@ -111,6 +111,30 @@ TOOLS: List[Dict[str, Any]] = [
                         "'conflict' (abort and return candidates), or 'ignore'."
                     ),
                 },
+                "protected": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, mark this memory as write-protected (e.g. derived from an authoritative doc/ADR) "
+                        "so ordinary conversation updates cannot overwrite or delete it without a new revision."
+                    ),
+                },
+                "source_doc": {
+                    "type": "string",
+                    "description": "Optional provenance source document path or URI.",
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Optional provenance revision identifier (e.g. git SHA or doc version).",
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional idempotency key for retry-safe deduplicated writes.",
+                },
+                "allow_protected_update": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Explicit override to allow updating a protected memory without a new revision.",
+                },
             },
             "required": ["category", "title", "content"],
         },
@@ -222,6 +246,14 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "If true, list only archived (cold) memories.",
                 },
+                "source_doc": {
+                    "type": "string",
+                    "description": "Optional exact provenance source_doc filter (reverse provenance lookup).",
+                },
+                "revision": {
+                    "type": "string",
+                    "description": "Optional provenance revision filter (used with source_doc).",
+                },
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
@@ -252,6 +284,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "If true, permanently tombstone the content hash so background auto-capture skips it.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, allow deleting a write-protected memory.",
                 },
             },
         },
@@ -432,6 +469,11 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             respect_tombstones=False,
             evidence_policy=args.get("evidence_policy", "warn"),
             on_similar=store_sim_mode,
+            protected=args.get("protected"),
+            source_doc=args.get("source_doc"),
+            revision=args.get("revision"),
+            idempotency_key=args.get("idempotency_key"),
+            allow_protected_update=bool(args.get("allow_protected_update", False)),
         )
         payload: Dict[str, Any] = {"action": action, "memory": record}
         if action in ("created", "updated", "merged") and isinstance(record, dict) and "id" in record:
@@ -501,6 +543,14 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
         return _tool_text(json.dumps({"count": len(results), "memories": results}, ensure_ascii=False, indent=2))
 
     if name == "memory_list":
+        if args.get("source_doc"):
+            results = store.query_by_source(
+                source_doc=args["source_doc"],
+                revision=args.get("revision"),
+                include_archived=bool(args.get("include_archived", False)),
+                limit=int(args.get("limit", 30)),
+            )
+            return _tool_text(json.dumps({"count": len(results), "memories": results}, ensure_ascii=False, indent=2))
         scopes = [args["scope"]] if args.get("scope") else None
         results = store.list_memories(
             category=args.get("category"),
@@ -519,6 +569,7 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             memory_id=args.get("id"),
             key=args.get("key"),
             forget=bool(args.get("forget", False)),
+            force=bool(args.get("force", False)),
         )
         if deleted is None:
             return _tool_text(json.dumps({"deleted": False, "message": "Memory not found"}, ensure_ascii=False))
