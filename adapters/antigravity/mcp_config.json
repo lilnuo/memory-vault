@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "store": {
+      "command": "python3",
+      "args": ["./server/mcp_server.py"]
+    }
+  }
+}

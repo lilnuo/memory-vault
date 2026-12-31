@@ -1,64 +1,71 @@
 {
+  "benchmark_type": "controlled_offline_benchmark",
   "python_version": "3.12.10",
+  "total_eval_samples": 88,
   "pitfall_capture": {
     "corpus": {
-      "good": 4,
-      "junk": 6,
-      "duplicate_of_curated": 1
+      "good": 6,
+      "junk": 8,
+      "duplicate_of_curated": 2,
+      "total": 16
     },
     "v1.3.0": {
-      "good_captured": 4,
-      "junk_captured": 6,
-      "duplicates_captured": 1,
-      "precision_pct": 36.4,
-      "auto_entries_in_startup_index": 11,
-      "stray_home_git_scope": "/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home"
+      "good_captured": 6,
+      "junk_captured": 7,
+      "duplicates_captured": 2,
+      "precision_pct": 40.0,
+      "auto_entries_in_startup_index": 15,
+      "stray_home_git_scope": "<TMP>/fake_home"
     },
-    "v1.3.1": {
-      "good_captured": 4,
+    "v1.4.0": {
+      "good_captured": 6,
+      "good_with_evidence": 6,
       "junk_captured": 0,
       "duplicates_captured": 0,
       "precision_pct": 100.0,
       "auto_entries_in_startup_index": 0,
-      "stray_home_git_scope": "/private/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home"
+      "stray_home_git_scope": "<TMP>/fake_home/Desktop/game"
     },
-    "fake_home": "/var/folders/wd/_mkyqpy10gl7ys4qjg75sxkh0000gn/T/tmpr62502ox/fake_home",
+    "fake_home": "<TMP>/fake_home",
     "tombstone_replay_blocked": true
   },
   "startup": {
-    "vault_total": 30,
+    "vault_total_active": 34,
+    "vault_archived": 1,
     "v1.0": {
       "memories_surfaced": 12,
       "chars": 1707,
       "est_tokens": 948,
       "chars_per_memory": 142.2
     },
-    "v1.1_to_v1.3": {
+    "v1.1_to_v1.4": {
       "memories_surfaced": 24,
       "pinned_full": 4,
       "indexed_compact": 20,
-      "chars": 1983,
-      "est_tokens": 1102,
-      "chars_per_memory": 82.6
+      "chars": 2042,
+      "est_tokens": 1134,
+      "chars_per_memory": 85.1
     }
   },
   "pre_invocation_recall": {
-    "generic_queries_count": 10,
-    "domain_queries_count": 8,
+    "generic_queries_count": 25,
+    "domain_queries_count": 20,
+    "other_repo_scope_leaked": false,
+    "archived_memory_leaked": false,
     "v1.0_to_v1.2_early": {
-      "false_positives": 8,
+      "false_positives": 20,
       "fpr_pct": 80.0,
-      "wasted_chars_on_generic": 5003,
-      "wasted_est_tokens": 2779,
-      "true_positives": 8,
+      "wasted_chars_on_generic": 11707,
+      "wasted_est_tokens": 6504,
+      "true_positives": 20,
       "tpr_pct": 100.0
     },
-    "v1.3": {
+    "v1.4": {
       "false_positives": 0,
       "fpr_pct": 0.0,
       "wasted_chars_on_generic": 0,
       "wasted_est_tokens": 0,
-      "true_positives": 8,
+      "true_positives": 20,
       "tpr_pct": 100.0
     }
   },
@@ -78,37 +85,97 @@
       "tombstone_anti_resurrection": true,
       "sidecar_ui": true,
       "observation_pool": true
+    },
+    "v1.4": {
+      "compaction_sync": true,
+      "tombstone_anti_resurrection": true,
+      "sidecar_ui": true,
+      "observation_pool": true,
+      "evidence_and_similarity_and_archive": true
     }
   },
   "preference_learning": {
-    "oneoff_instructions_tested": 5,
-    "recurring_paraphrased_prefs_tested": 3,
-    "explicit_remember_tested": 1,
+    "turns_tested": 18,
+    "oneoff_instructions_tested": 6,
+    "canonical_paraphrased_prefs_tested": 3,
+    "freetext_paraphrased_prefs_tested": 2,
+    "explicit_remember_tested": 2,
     "v1.0_manual_only": {
       "oneoff_false_saves": 0,
       "cross_session_auto_learned": 0,
+      "freetext_paraphrases_promoted": 0,
       "explicit_auto_saved": 0,
       "duplicate_rows": 0
     },
     "v1.1_v1.2_single_turn": {
       "oneoff_false_saves": 4,
-      "oneoff_leak_rate_pct": 80.0,
-      "total_pref_rows_written": 5,
+      "oneoff_leak_rate_pct": 66.7,
+      "total_pref_rows_written": 10,
       "paraphrase_dedup": false
     },
-    "v1.3_observation_pool": {
+    "v1.4_observation_and_similarity": {
       "oneoff_false_saves": 0,
       "oneoff_leak_rate_pct": 0.0,
-      "cross_session_paraphrases_promoted": 3,
-      "explicit_auto_saved": 0,
-      "total_pref_rows_written": 3,
+      "canonical_paraphrases_promoted": 3,
+      "freetext_paraphrases_promoted": 2,
+      "explicit_auto_saved": 2,
+      "total_pref_rows_written": 7,
       "duplicate_rows": 0,
       "paraphrase_dedup": true
     }
   },
+  "governance_and_security_v14": {
+    "secrets_blocked": 5,
+    "secrets_total": 5,
+    "prompt_injection_neutralized": true,
+    "evidence_grounded_accepted": true,
+    "evidence_ungrounded_rejected": true,
+    "evidence_ungrounded_staged": true,
+    "similarity_paraphrase_merged": true,
+    "similarity_same_domain_distinct_preserved": true,
+    "auto_archive_policy_and_star5_exemption": true
+  },
+  "boundary_failure_cases": [
+    {
+      "id": "BF-01",
+      "title": "显式“记住”指令因包含“插件”二字被元指令正则静默吞掉",
+      "repro_input": "记住：核心插件代码必须兼容 Python 3.9",
+      "pre_fix_behavior": "v1.3.1 的 META_IGNORE_RE 包含裸词 `插件`，导致整轮被跳过，`explicit_auto_saved` 静默归 0。",
+      "root_cause": "元指令屏蔽规则粒度过粗且排在 `extract_explicit_remember` 之前。",
+      "fix": "收窄 META_IGNORE_RE 为 `记忆插件` 等明确元查询，并让显式“记住”优先判定。",
+      "regression_passed": true
+    },
+    {
+      "id": "BF-02",
+      "title": "两条报错签名完全不同的自动踩坑因回复模板重合被误合并",
+      "repro_input": "EADDRINUSE :::5173 vs fatal: unable to access repo (shared Chinese fix boilerplate)",
+      "pre_fix_behavior": "v1.4.0 M1 初期对自动踩坑直接启用无条件正文相似归并，导致第二条不同报错被误覆盖/跳过。",
+      "root_cause": "自动踩坑已按报错签名哈希键入，正文去重未区分“人工精修覆盖”与“自动条目报错签名比对”。",
+      "fix": "`_covered_by_existing` 对自动条目要求报错特征命中才判定覆盖，保留人工精修的语义去重能力。",
+      "regression_passed": true
+    },
+    {
+      "id": "BF-03",
+      "title": "宿主目录残留 ~/.git 导致所有桌面项目记忆坍缩到同一 scope",
+      "repro_input": "~/.git exists + workspace ~/Desktop/game (no local .git)",
+      "pre_fix_behavior": "v1.3.0 向上爬目录命中 ~/.git，所有无独立仓库的项目记忆互相串台。",
+      "root_cause": "`resolve_git_root` 未将 `$HOME` 设为向上搜索的硬停边界。",
+      "fix": "命中 `$HOME` 立即中止攀爬，并自动迁移历史 `$HOME` scope 记录至 `global`。",
+      "regression_passed": true
+    },
+    {
+      "id": "BF-04",
+      "title": "命令依据 `evidence` 夹带明文密钥或极短合成文本误触发相似合并",
+      "repro_input": "evidence='curl -H Authorization: Bearer sk-...' & short synthetic ('p0','x') vs ('p1','x')",
+      "pre_fix_behavior": "若仅对 title/content 做密钥扫描，`evidence` 会成为凭据泄露旁路；若相似度不做最小词项门槛，短文本易误并。",
+      "root_cause": "新增字段未同步纳入 `contains_secret`，短文本未限制最小特征交集数。",
+      "fix": "存储层统一校验 `title+content+evidence` 密钥正则，并对 `<2` 特征交集做上限封顶。",
+      "regression_passed": true
+    }
+  ],
   "hook_latency_ms_median": {
-    "SessionStart": 96.3,
-    "PreInvocation": 103.7,
-    "Stop_async_detach": 68.6
+    "SessionStart": 102.2,
+    "PreInvocation": 104.9,
+    "Stop_async_detach": 66.5
   }
 }

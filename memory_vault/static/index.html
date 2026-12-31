@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="mv-token" content="{{TOKEN}}" />
+  <meta name="mv-version" content="{{VERSION}}" />
+  <title>Memory Vault</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="mv-panel-shell" data-agy-ext-root="memory-vault">
+    <header class="mv-panel-topbar">
+      <select id="mv-scope-select" class="mv-panel-select" aria-label="选择作用域"></select>
+      <button id="mv-add-btn" class="mv-panel-iconbtn" type="button" title="新建记忆">+</button>
+      <button id="mv-obs-btn" class="mv-panel-iconbtn" type="button" title="查看跨会话观察池（未转正）">观察中</button>
+      <button id="mv-archive-btn" class="mv-panel-iconbtn" type="button" title="查看冷归档条目（恢复或彻底清理）">归档</button>
+      <button id="mv-mirror-btn" class="mv-panel-iconbtn" type="button" title="查看 MEMORIES.md">MD</button>
+      <button id="mv-tomb-btn" class="mv-panel-iconbtn" type="button" title="查看永久遗忘墓碑">墓碑</button>
+      <button id="mv-refresh-btn" class="mv-panel-iconbtn" type="button" title="刷新">↻</button>
+    </header>
+
+    <div id="mv-error" class="mv-panel-err" hidden></div>
+
+    <div id="mv-filterbar" class="mv-panel-filterbar">
+      <input id="mv-search" class="mv-panel-search" type="search" placeholder="搜索偏好、踩坑、标签… ( / )" />
+      <div id="mv-chips" class="mv-panel-chips"></div>
+    </div>
+
+    <main id="mv-body" class="mv-panel-body"></main>
+
+    <footer class="mv-panel-footer">
+      <span id="mv-stats-text">加载中…</span>
+      <span id="mv-version-text">v{{VERSION}}</span>
+    </footer>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

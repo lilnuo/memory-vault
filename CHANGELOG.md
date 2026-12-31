@@ -2,6 +2,31 @@
 
 All notable changes to **Memory Vault** are documented here, along with quantitative trade-offs tracked in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
+## [v1.4.0] — Governance Loop, Cross-Client Packaging & Real-Scale Benchmarks (`N = 88`)
+- **Evidence Verification (`memory_vault/facets.py`, `memory_vault/store.py`, `hooks/bg_collect.py`)**:
+  - Added smooth auto-migrated `evidence` column on `memories` (indexed in FTS5, guarded against secrets, rendered in `MEMORIES.md`, editable in Sidecar UI).
+  - Added `assess_evidence()` for `pitfall` and `decision` writes with `evidence_policy="warn" | "stage" | "reject"`, allowing ungrounded candidates to warn, downgrade to the `observations` pool, or be rejected before polluting long-term memory.
+  - Enhanced `bg_collect.py` with `_extract_pitfall_with_evidence()` to record structured `cmd:` / `file:` / `err:` anchors on auto-captured pitfalls while keeping backwards compatibility.
+- **Free-Text Similarity Dedup & Paraphrase Convergence**:
+  - Added zero-dependency hybrid weighted Dice/containment similarity scoring (`compute_text_similarity`) over normalized code/Latin identifiers and CJK bigrams, backed by FTS5 candidate recall (`find_similar`).
+  - `MemoryStore.save()` and MCP `memory_save` now support `on_similar="warn" | "merge" | "conflict" | "ignore"` (merging preserves higher importance, merges tags/evidence, and protects `★5` redlines and curated entries from degradation).
+  - `MemoryStore.observe()` now converges non-canonical free-text paraphrases (`obs.*`) across distinct conversations so habits outside the hardcoded canonical facets also auto-promote cleanly with zero duplicates.
+- **Cold Auto-Archiving (`★5` Exempt) & Sidecar Management**:
+  - Added smooth auto-migrated `archived_at` column and `vault_meta` table; archived memories are excluded from active `list`, `search`, `SessionStart`, `PreInvocation`, and `MEMORIES.md`.
+  - Added `archive()`, `unarchive()`, `auto_archive_stale()` (auto-captured `30d`, low-star `60d`, untouched `★3` `90d`, with hard `★5`/`★4`/reused exemptions), and `purge_archived()`.
+  - Added throttled daily background sweep in `bg_collect.py`, new MCP tool `memory_archive`, and a dedicated **「归档」** view in the Sidecar UI (scan, restore, purge with 2-step confirmation, and `evidence` editor).
+- **Bug Fixes & Resilience**:
+  - Fixed `META_IGNORE_RE` in `bg_collect.py` where bare `"插件"` silently dropped explicit `"记住：核心插件代码必须兼容 Python 3.9"` directives (`BF-01`).
+  - Added automatic `memories_fts` index rebuild on startup if `memories` has rows while the FTS index is empty.
+- **Real-Scale Benchmarks (`N = 88`) & Anonymized Runtime Stats**:
+  - Expanded `benchmarks/eval_versions.py` & `benchmarks/pitfall_suite.py` to `N = 88` desensitized samples plus 4 real reproducible boundary failure-case regressions (`BF-01`..`BF-04`).
+  - Added strictly anonymized `MemoryStore.runtime_report()`, MCP `memory_stats(anonymized_report=true)`, and `benchmarks/export_runtime_stats.py`.
+- **Cross-Client Packaging, Architecture Refactor & CI**:
+  - Decomposed `store.py` into single-responsibility modules: `db.py` (WAL init once + `PRAGMA user_version=4` incremental migrations + `BEGIN IMMEDIATE` + `PRAGMA foreign_keys=ON`), `tokenizer.py`, `search.py` (multi-column FTS5 `header_tokens`/`body_tokens` with zero per-hit re-tokenization + pluggable `Reranker` Protocol), `logger.py` (stdlib `RotatingFileHandler` JSONL logging, strict MCP stdout purity), and thin `store.py` facade.
+  - Hardened P0 blockers: MCP export path whitelist (`Path.resolve()` + `os.path.commonpath`), PID+UUID atomic mirror writes with unlimited export, single-transaction TOCTOU-safe `observe()`, Sidecar edit-by-ID + `PUT /api/memories/<id>` + 400/500 separation + `reqSeq` polling guard, static UI asset split (`static/{index.html,style.css,app.js}`), and host path sanitization.
+  - Decoupled Antigravity hooks and sidecar manifest under `adapters/antigravity/` (with `install.sh` updated), added `LICENSE` (MIT), `.github/workflows/ci.yml` (Python 3.9/3.12 + `ruff`), 16-process concurrency stress tests, and `benchmarks/stress_and_eval.py` (100/1k/10k latency breakdown + 200-query independent hold-out blind evaluation).
+  - Added PEP 621 `pyproject.toml` (zero third-party dependencies, Python 3.9+) exposing `memory-vault-mcp`, `memory-vault-ui`, and `memory-vault-cli`.
+
 ## [v1.3.1] — Scope Isolation, Auto-Pitfall Quality & Sidecar Hardening
 - **Scope isolation**: `resolve_git_root` never treats `$HOME` as a project root and never climbs above it. A stray `~/.git` (dotfiles repo / accidental `git init`) previously collapsed every project under `$HOME` into one shared scope. Existing `$HOME`-scoped rows are migrated to `global` on startup.
 - **Auto-captured pitfall quality (`hooks/bg_collect.py`)**:

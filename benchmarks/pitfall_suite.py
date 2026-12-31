@@ -1,8 +1,8 @@
-"""Suite 6 (v1.3.1): auto-captured pitfall quality, scope isolation, and tombstone replay.
+"""Suite 6 (v1.3.1 -> v1.4.0): auto-captured pitfall quality, evidence anchors, scope isolation, and tombstone replay.
 
 The corpus mirrors real auto-captured entries observed in a live vault (chatter replies stored
-as "fixes", `diff`/`grep` exit-1 treated as failures, duplicates of curated pitfalls), plus
-genuine failure -> recovery -> explained-fix turns that SHOULD be captured.
+as "fixes", `diff`/`grep`/`rg` exit-1 treated as failures, secret-bearing commands, duplicates
+of curated pitfalls), plus genuine failure -> recovery -> explained-fix turns that SHOULD be captured.
 """
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def _legacy_extract(turn: List[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Labeled corpus
+# Labeled corpus (16 desensitized turns)
 # ---------------------------------------------------------------------------
 def _turn(cmd: str, code: int, output: str, reply: str) -> List[Dict[str, Any]]:
     return [
@@ -79,12 +79,17 @@ def _turn(cmd: str, code: int, output: str, reply: str) -> List[Dict[str, Any]]:
 GOOD = [
     _turn("npm run dev", 1, "Error: listen EADDRINUSE: address already in use :::5173",
           "起来了。\n\n根因是 5173 端口被上次没退出的 vite 进程占着，改用 --port 5174 解决。"),
-    _turn("python3 app.py", 1, "ModuleNotFoundError: No module named 'yaml'",
+    _turn("python3 scripts/app.py", 1,
+          'Traceback (most recent call last):\n  File "scripts/app.py", line 4, in <module>\nModuleNotFoundError: No module named \'yaml\'',
           "跑通了。\n\n原因是系统 Python 没装 PyYAML，pip 又吃不到证书；改用内置 YAML 子集解析器绕过了依赖。"),
     _turn("./deploy.sh", 126, "zsh: permission denied: ./deploy.sh",
           "好了。\n\n由于脚本没有可执行位导致 permission denied，chmod +x 之后解决。"),
     _turn("docker compose up", 1, "Error response from daemon: Ports are not available: 5432 already in use",
           "搞定。\n\n根因是本机 Postgres 占用了 5432，把 compose 映射改成 5433 解决。"),
+    _turn("pytest tests/test_api.py", 2, "ImportError: No module named 'my_pkg.core'",
+          "通了。\n\n原因在于 src 布局未以 editable 安装且缺 pythonpath，改用 pyproject.toml 配置 pythonpath=src 解决。"),
+    _turn("python3 scripts/migrate.py", 1, "sqlite3.OperationalError: database is locked",
+          "稳了。\n\n根因是并发写连接未开启 WAL 与 busy_timeout，改为启用 PRAGMA journal_mode=WAL 和 busy_timeout=5000 规避。"),
 ]
 
 JUNK = [
@@ -97,30 +102,43 @@ JUNK = [
     # Real junk #4: test failure + victory-lap reply
     _turn("python3 -m unittest", 1, "test_yaml_loader (t.T) ... ERROR",
           "干完了，这波实测直接抓出一个真 Bug，顺手跑通了第一次迭代，已修复并推送。"),
-    # diff exit 1 = "files differ" (happened in this very session)
+    # diff exit 1 = "files differ"
     _turn("cd repo && diff -rq . ~/installed", 1, "Only in .: CHANGELOG.md\nFiles a and b differ",
           "安装目录和仓库版本不一致，修复前先把差异列出来。"),
     # grep exit 1 = "no match"
     _turn("cd src && grep -rn TODO .", 1, "",
           "没有遗留 TODO，修复工作已全部完成。"),
+    # rg exit 1 = "no match"
+    _turn("rg 'DEPRECATED' lib/", 1, "",
+          "全部清理干净了，没有任何残留。"),
     # Non-zero exit without any error line
     _turn("make bundle", 2, "building 42 objects...\nwriting dist/",
           "重新打包一次就好了，已修复。"),
+    # Secret-bearing command line must never be captured
+    _turn("curl -H 'Authorization: Bearer sk-live-secret-token-1234567890abcdef' https://api.example.com", 22,
+          "curl: (22) The requested URL returned error: 401",
+          "根因是旧的 API token 已过期，改用环境变量里的新 token 解决。"),
 ]
 
 DUPLICATE = [
     _turn("git push origin main", 128, "fatal: failed to get: -25320",
           "推上去了。\n\n根因是 HTTPS remote 走 macOS 钥匙串，非交互终端拿不到凭据，改用 SSH + id_ed25519 解决。"),
+    _turn("docker compose up -d", 1, "bind: address already in use on port 5432",
+          "好了。\n\n根因是本机 Homebrew Postgres 占用 5432 端口，把 Docker Compose 容器端口改成 5433 避开冲突。"),
 ]
 
 
 def run_pitfall_suite(tmp_p: Path) -> Dict[str, Any]:
+    tmp_p = tmp_p.resolve()
     # --- capture precision ---
     legacy_good = sum(1 for t in GOOD if _legacy_extract(t))
     legacy_junk = sum(1 for t in JUNK if _legacy_extract(t))
     legacy_dup = sum(1 for t in DUPLICATE if _legacy_extract(t))  # v1.3.0 had no curated-dedup
-    new_good = sum(1 for t in GOOD if bg_collect._extract_pitfall(t))
-    new_junk = sum(1 for t in JUNK if bg_collect._extract_pitfall(t))
+
+    good_extracted = [bg_collect._extract_pitfall_with_evidence(t) for t in GOOD]
+    new_good = sum(1 for r in good_extracted if r is not None)
+    new_good_with_ev = sum(1 for r in good_extracted if r is not None and bool(r[4]))
+    new_junk = sum(1 for t in JUNK if bg_collect._extract_pitfall_with_evidence(t))
 
     db = tmp_p / "pitfall_suite.db"
     store = MemoryStore(db_path=db, auto_mirror=False)
@@ -129,10 +147,15 @@ def run_pitfall_suite(tmp_p: Path) -> Dict[str, Any]:
         title="GitHub 非交互推送需走 SSH + id_ed25519",
         content="现象：HTTPS remote 报 macOS 钥匙串错误 `fatal: failed to get: -25320` | 根因：钥匙串无凭据 | 避坑：SSH + id_ed25519",
     )
+    store.save(
+        category="pitfall", key="pitfall.docker_pg_port", importance=4,
+        title="Docker Compose 5432 端口冲突",
+        content="现象: bind 5432 failed | 根因: 本机 Homebrew Postgres 占用 5432 端口 | 避坑: Docker Compose 容器映射到 5433",
+    )
     new_dup = 0
     for t in DUPLICATE:
-        res = bg_collect._extract_pitfall(t)
-        if res and not bg_collect._covered_by_existing(store, res[0], res[3], "global"):
+        res = bg_collect._extract_pitfall_with_evidence(t)
+        if res and not bg_collect._covered_by_existing(store, res[0], res[3], "global", title=res[1], content=res[2]):
             new_dup += 1
 
     def _precision(good: int, junk: int, dup: int) -> float:
@@ -147,13 +170,14 @@ def run_pitfall_suite(tmp_p: Path) -> Dict[str, Any]:
     with mock.patch.object(store_mod, "_home_dir", return_value=home):
         s2 = MemoryStore(db_path=tmp_p / "pollution.db", auto_mirror=False)
         s2.save(category="pitfall", title="curated global four", content="x", importance=4)
-        for t in GOOD:
-            res = bg_collect._extract_pitfall(t)
+        for res in good_extracted:
             if not res:
                 continue
-            key, title, content, _snip = res
-            s2.save(category="pitfall", key=key, title=title, content=content, scope=str(project),
-                    tags=["auto-captured"], importance=bg_collect.AUTO_PITFALL_IMPORTANCE)
+            key, title, content, _snip, evidence = res
+            s2.save(
+                category="pitfall", key=key, title=title, content=content, evidence=evidence,
+                scope=str(project), tags=["auto-captured"], importance=bg_collect.AUTO_PITFALL_IMPORTANCE,
+            )
         _, indexed = s2.get_startup_bundle(scopes=[str(project)])
         new_auto_in_index = sum(1 for m in indexed if "auto-captured" in m["tags"])
         # v1.3.0 rule: every non-global ★3 entry was indexed, and sorted ahead of global ★4.
@@ -164,27 +188,33 @@ def run_pitfall_suite(tmp_p: Path) -> Dict[str, Any]:
     s3 = MemoryStore(db_path=tmp_p / "tomb.db", auto_mirror=False)
     mem, _ = s3.save(category="preference", title="以后一律用 tabs 缩进", content="缩进统一使用 tabs")
     s3.delete(memory_id=mem["id"], forget=True)
-    _, replay_action = s3.save(category="preference", title="以后一律用 tabs 缩进", content="缩进统一使用 tabs",
-                               respect_tombstones=True)
+    _, replay_action = s3.save(
+        category="preference", title="以后一律用 tabs 缩进", content="缩进统一使用 tabs",
+        respect_tombstones=True,
+    )
+
+    def _mask_tmp(val: str) -> str:
+        return str(val).replace(str(tmp_p), "<TMP>")
 
     return {
-        "corpus": {"good": len(GOOD), "junk": len(JUNK), "duplicate_of_curated": len(DUPLICATE)},
+        "corpus": {"good": len(GOOD), "junk": len(JUNK), "duplicate_of_curated": len(DUPLICATE), "total": len(GOOD) + len(JUNK) + len(DUPLICATE)},
         "v1.3.0": {
             "good_captured": legacy_good,
             "junk_captured": legacy_junk,
             "duplicates_captured": legacy_dup,
             "precision_pct": _precision(legacy_good, legacy_junk, legacy_dup),
             "auto_entries_in_startup_index": legacy_auto_in_index,
-            "stray_home_git_scope": str(home),
+            "stray_home_git_scope": _mask_tmp(str(home)),
         },
-        "v1.3.1": {
+        "v1.4.0": {
             "good_captured": new_good,
+            "good_with_evidence": new_good_with_ev,
             "junk_captured": new_junk,
             "duplicates_captured": new_dup,
             "precision_pct": _precision(new_good, new_junk, new_dup),
             "auto_entries_in_startup_index": new_auto_in_index,
-            "stray_home_git_scope": new_scope,
+            "stray_home_git_scope": _mask_tmp(new_scope),
         },
-        "fake_home": str(home),
+        "fake_home": _mask_tmp(str(home)),
         "tombstone_replay_blocked": replay_action == "skipped",
     }

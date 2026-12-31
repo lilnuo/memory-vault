@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit, concurrency, and E2E test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Install package in isolated check & smoke test CLI/MCP
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install .
+          memory-vault-cli --version
+          memory-vault-mcp --version
+          memory-vault-ui --version
+
+      - name: Run ruff lint check
+        if: matrix.python-version == '3.12'
+        run: |
+          python3 -m pip install ruff
+          ruff check .
