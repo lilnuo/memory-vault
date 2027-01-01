@@ -490,6 +490,11 @@ class MemoryStore:
         respect_tombstones: bool = False,
         on_similar: str = "ignore",
         similarity_threshold: float = 0.58,
+        protected: Optional[bool] = None,
+        source_doc: Optional[str] = None,
+        revision: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        allow_protected_update: bool = False,
     ) -> Tuple[Dict[str, Any], str]:
         cat = (category or "").strip().lower()
         clean_title = (title or "").strip()
@@ -506,7 +511,18 @@ class MemoryStore:
         clean_tags = normalize_tags(tags)
         clean_imp = max(1, min(5, int(importance)))
         sim_mode = (on_similar or "ignore").strip().lower()
+        clean_source = (source_doc or "").strip() if source_doc is not None else None
+        clean_rev = (revision or "").strip() if revision is not None else None
+        clean_idem = (idempotency_key or "").strip() or None
         now = utc_now_iso()
+
+        if clean_idem:
+            idem_row = conn.execute(
+                "SELECT * FROM memories WHERE idempotency_key = ?",
+                (clean_idem,),
+            ).fetchone()
+            if idem_row is not None:
+                return self._row_to_dict(idem_row), "idempotent_hit"
 
         if not respect_tombstones:
             hashes_to_clear = [h for h in (c_hash, t_hash) if h]
@@ -532,17 +548,51 @@ class MemoryStore:
         if existing is not None:
             if respect_tombstones and existing["archived_at"]:
                 return {"skipped": True, "reason": "archived", "title": clean_title}, "skipped"
+
+            existing_protected = bool(existing["protected"]) if "protected" in existing.keys() else False
+            existing_source = (existing["source_doc"] or "") if "source_doc" in existing.keys() else ""
+            existing_rev = (existing["revision"] or "") if "revision" in existing.keys() else ""
+            existing_idem = existing["idempotency_key"] if "idempotency_key" in existing.keys() else None
+
+            if existing_protected and not allow_protected_update:
+                has_new_rev = bool(clean_rev and clean_rev != existing_rev)
+                same_source_ok = (not existing_source) or (not clean_source) or (clean_source == existing_source)
+                if not (has_new_rev and same_source_ok):
+                    return {
+                        "blocked": True,
+                        "reason": "protected_memory",
+                        "id": int(existing["id"]),
+                        "key": existing["key"],
+                        "title": existing["title"],
+                        "source_doc": existing_source,
+                        "revision": existing_rev,
+                    }, "blocked_protected"
+
             row_id = int(existing["id"])
             merged_key = clean_key if memory_id is not None else (clean_key or existing["key"])
             merged_evidence = existing["evidence"] if evidence is None else ev_text
+            if protected is None:
+                merged_protected = 1 if existing_protected else 0
+            elif existing_protected and not allow_protected_update:
+                merged_protected = 1
+            else:
+                merged_protected = 1 if protected else 0
+            merged_source = existing_source if clean_source is None else (clean_source or existing_source)
+            merged_rev = existing_rev if clean_rev is None else (clean_rev or existing_rev)
+            merged_idem = clean_idem or existing_idem
             conn.execute(
                 """
                 UPDATE memories
                 SET key = ?, category = ?, scope = ?, title = ?, content = ?,
-                    evidence = ?, tags = ?, importance = ?, updated_at = ?, archived_at = NULL
+                    evidence = ?, tags = ?, importance = ?, updated_at = ?, archived_at = NULL,
+                    protected = ?, source_doc = ?, revision = ?, idempotency_key = ?
                 WHERE id = ?
                 """,
-                (merged_key, cat, clean_scope, clean_title, clean_content, merged_evidence, clean_tags, clean_imp, now, row_id),
+                (
+                    merged_key, cat, clean_scope, clean_title, clean_content,
+                    merged_evidence, clean_tags, clean_imp, now,
+                    merged_protected, merged_source, merged_rev, merged_idem, row_id,
+                ),
             )
             self._sync_fts(conn, row_id, merged_key, clean_title, clean_content, clean_tags, cat, merged_evidence)
             action = "updated"
@@ -588,6 +638,17 @@ class MemoryStore:
                     merge_target = conn.execute("SELECT * FROM memories WHERE id = ?", (int(cand["id"]),)).fetchone()
 
             if merge_target is not None:
+                mt_protected = bool(merge_target["protected"]) if "protected" in merge_target.keys() else False
+                if mt_protected and not allow_protected_update:
+                    return {
+                        "blocked": True,
+                        "reason": "protected_memory",
+                        "id": int(merge_target["id"]),
+                        "key": merge_target["key"],
+                        "title": merge_target["title"],
+                        "source_doc": (merge_target["source_doc"] or "") if "source_doc" in merge_target.keys() else "",
+                        "revision": (merge_target["revision"] or "") if "revision" in merge_target.keys() else "",
+                    }, "blocked_protected"
                 row_id = int(merge_target["id"])
                 merged_key = merge_target["key"] or clean_key
                 merged_imp = max(int(merge_target["importance"]), clean_imp)
@@ -639,10 +700,16 @@ class MemoryStore:
             else:
                 cur = conn.execute(
                     """
-                    INSERT INTO memories(key, category, scope, title, content, evidence, tags, importance, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO memories(
+                        key, category, scope, title, content, evidence, tags, importance,
+                        created_at, updated_at, protected, source_doc, revision, idempotency_key
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (clean_key, cat, clean_scope, clean_title, clean_content, ev_text, clean_tags, clean_imp, now, now),
+                    (
+                        clean_key, cat, clean_scope, clean_title, clean_content, ev_text, clean_tags, clean_imp,
+                        now, now, 1 if protected else 0, clean_source or "", clean_rev or "", clean_idem,
+                    ),
                 )
                 row_id = int(cur.lastrowid)
                 self._sync_fts(conn, row_id, clean_key, clean_title, clean_content, clean_tags, cat, ev_text)
@@ -668,6 +735,11 @@ class MemoryStore:
         on_similar: str = "ignore",
         similarity_threshold: float = 0.58,
         conversation_id: str = "default",
+        protected: Optional[bool] = None,
+        source_doc: Optional[str] = None,
+        revision: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+        allow_protected_update: bool = False,
     ) -> Tuple[Dict[str, Any], str]:
         cat = (category or "").strip().lower()
         if cat not in VALID_CATEGORIES:
@@ -735,6 +807,11 @@ class MemoryStore:
                 respect_tombstones=respect_tombstones,
                 on_similar=on_similar,
                 similarity_threshold=similarity_threshold,
+                protected=protected,
+                source_doc=source_doc,
+                revision=revision,
+                idempotency_key=idempotency_key,
+                allow_protected_update=allow_protected_update,
             )
 
         if action in ("created", "updated", "merged"):
@@ -778,6 +855,8 @@ class MemoryStore:
                 return None
             if int(row["importance"]) >= 5 and not force:
                 raise ValueError("Refused to archive ★5 core redline memory (exempt from archiving).")
+            if ("protected" in row.keys() and bool(row["protected"])) and not force:
+                raise ValueError("Refused to archive protected memory without force=True.")
             now = utc_now_iso()
             conn.execute(
                 "UPDATE memories SET archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?",
@@ -826,7 +905,7 @@ class MemoryStore:
 
         with self._connect(immediate=not dry_run) as conn:
             rows = conn.execute(
-                "SELECT * FROM memories WHERE archived_at IS NULL AND importance < 4 AND hit_count = 0 ORDER BY updated_at ASC"
+                "SELECT * FROM memories WHERE archived_at IS NULL AND importance < 4 AND hit_count = 0 AND protected = 0 ORDER BY updated_at ASC"
             ).fetchall()
             for row in rows:
                 imp = int(row["importance"])
@@ -956,6 +1035,7 @@ class MemoryStore:
         memory_id: Optional[int] = None,
         key: Optional[str] = None,
         forget: bool = False,
+        force: bool = False,
     ) -> Optional[Dict[str, Any]]:
         if memory_id is None and not (key and key.strip()):
             raise ValueError("Provide either id or key to delete a memory")
@@ -966,6 +1046,8 @@ class MemoryStore:
                 row = conn.execute("SELECT * FROM memories WHERE key = ?", (key.strip().lower(),)).fetchone()
             if row is None:
                 return None
+            if ("protected" in row.keys() and bool(row["protected"])) and not force:
+                raise ValueError("Refused to delete protected memory without force=True.")
 
             if forget:
                 now = utc_now_iso()
@@ -986,6 +1068,33 @@ class MemoryStore:
 
         self._refresh_mirror_safe()
         return deleted
+
+    def query_by_source(
+        self,
+        *,
+        source_doc: str,
+        revision: Optional[str] = None,
+        include_archived: bool = False,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
+        """Bidirectional provenance lookup: find all memories derived from `source_doc`."""
+        clean_source = (source_doc or "").strip()
+        if not clean_source:
+            return []
+        clauses = ["source_doc = ?"]
+        params: List[Any] = [clean_source]
+        if revision is not None and str(revision).strip():
+            clauses.append("revision = ?")
+            params.append(str(revision).strip())
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        params.append(max(1, min(500, int(limit))))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY importance DESC, updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows]
 
     def list_memories(
         self,
