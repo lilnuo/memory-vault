@@ -1,0 +1,46 @@
+# Copy this file to `.github/workflows/adt-pr-review.yml` in your repository.
+# Zero-dependency AI + Deterministic PR Reviewer powered by agent-decision-tree:
+# - Blocks leaked `.env` / private keys / inline API tokens before they reach any LLM
+# - Recalls repo architectural constraints & rejected approaches from `.adt/memory/`
+# - Updates a single idempotent PR review comment on every push
+name: ADT PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  adt-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with base history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install agent-decision-tree (zero external dependencies)
+        run: pip install "git+https://github.com/lilnuo/agent-decision-tree.git"
+
+      - name: Run deterministic + memory-aware PR review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional: add OPENAI_API_KEY (or DeepSeek/OpenAI-compatible base URL) and switch --executor to `api`
+          # OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          # OPENAI_BASE_URL: https://api.deepseek.com/v1
+          # OPENAI_MODEL: deepseek-chat
+        run: |
+          adt review-pr \
+            --base "origin/${{ github.base_ref }}" \
+            --head HEAD \
+            --executor local \
+            --post-comment \
+            --fail-on-secrets
