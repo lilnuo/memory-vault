@@ -208,14 +208,19 @@ class CollectorTests(TempVaultMixin, unittest.TestCase):
                 fh.write(json.dumps(e, ensure_ascii=False) + "\n")
             fh.write(trailing_partial)
 
-    def _turn(self, base, err="Error: EADDRINUSE: address already in use :::5173"):
+    def _turn(
+        self,
+        base,
+        err="Error: EADDRINUSE: address already in use :::5173",
+        reply="根因是 5173 端口被旧进程占用，改用 5174 端口解决。",
+    ):
         return [
             _user_step(base, "起一下服务"),
             _tool_step(base + 1, "npm run dev"),
             _result_step(base + 2, 1, err),
             _tool_step(base + 3, "npm run dev -- --port 5174"),
             _result_step(base + 4, 0, "ready"),
-            _reply_step(base + 5, "根因是 5173 端口被旧进程占用，改用 5174 端口解决。"),
+            _reply_step(base + 5, reply),
         ]
 
     def test_auto_pitfall_saved_as_low_priority(self):
@@ -252,7 +257,12 @@ class CollectorTests(TempVaultMixin, unittest.TestCase):
 
     def test_capped_run_defers_last_turn(self):
         tr = self.tmp / "t.jsonl"
-        self._write(tr, self._turn(0) + self._turn(10, err="fatal: unable to access repo"))
+        turn2 = self._turn(
+            10,
+            err="ModuleNotFoundError: No module named 'yaml'",
+            reply="根因是系统 Python 没装 PyYAML，改用纯标准库绕过依赖。",
+        )
+        self._write(tr, self._turn(0) + turn2)
         size_first = len("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self._turn(0)).encode())
         with mock.patch.object(bg_collect, "MAX_TRANSCRIPT_BYTES_PER_RUN", size_first + 10):
             bg_collect.process_transcript({"conversationId": "c3", "transcriptPath": str(tr)})

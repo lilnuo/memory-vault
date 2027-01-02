@@ -29,7 +29,14 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from memory_vault.facets import assess_evidence, classify_implicit_observation, extract_explicit_remember  # noqa: E402
 from memory_vault.logger import log_event  # noqa: E402
-from memory_vault.store import MemoryStore, _days_since, contains_secret, normalize_scope, utc_now_iso  # noqa: E402
+from memory_vault.store import (  # noqa: E402
+    MemoryStore,
+    _days_since,
+    contains_secret,
+    normalize_scope,
+    resolve_git_root,
+    utc_now_iso,
+)
 
 # Upper bound per Stop run (whole lines only); a turn cut by the cap is deferred to the next run.
 MAX_TRANSCRIPT_BYTES_PER_RUN = 8 * 1024 * 1024
@@ -60,7 +67,7 @@ EXIT1_OK_CMD_RE = re.compile(r"(?:^|[;&|(]\s*)(?:diff|grep|egrep|fgrep|rg|cmp|te
 # A line must look like a genuine error to be recorded as the symptom (no fallback to random output).
 ERROR_LINE_RE = re.compile(
     r"(?:\berror\b|[A-Za-z]+(?:Error|Exception)\b|\bfatal\b|exception|traceback|denied|not found|no such file|\bcannot\b|can't|"
-    r"\bfailed\b|\bfailure\b|refused|timed out|\bunable to\b|报错|失败|错误|找不到|拒绝|无法)",
+    r"address already in use|\bfailed\b|\bfailure\b|refused|timed out|\bunable to\b|报错|失败|错误|找不到|拒绝|无法)",
     re.IGNORECASE,
 )
 EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt)|AssertionError|KeyError|StopIteration)\b:?")
@@ -78,6 +85,80 @@ CAUSE_FIX_RE = re.compile(
 )
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?;])\s*|\n+")
+
+# Ad-hoc inline scripts (python -c, heredocs, node -e, etc.) whose syntax/name typos are
+# ephemeral agent typing errors with zero cross-session reuse value.
+INLINE_SCRIPT_RE = re.compile(
+    r"(?:^|[;&|]\s*)(?:python3?(?:\.\d+)?\s+(?:-c\b|-\s*<<)|(?:node|deno|bun)\s+(?:-e|--eval)\b|(?:ruby|perl)\s+-e\b)",
+    re.IGNORECASE,
+)
+EPHEMERAL_TYPO_ERR_RE = re.compile(
+    r"\b(?:SyntaxError|IndentationError|TabError|NameError|UnboundLocalError)\b"
+)
+QUOTED_MOD_RE = re.compile(r"(?:No module named|Cannot find module)\s+['\"]([^'\"]+)['\"]", re.IGNORECASE)
+CMD_NOT_FOUND_RE = re.compile(r"command not found:\s*([A-Za-z0-9_.\-]+)", re.IGNORECASE)
+PORT_OR_ERRNO_RE = re.compile(r"(?:::|port\s+|:\s*|code\s*[:=]?\s*|failed to get:\s*-?|\b)(\d{3,5})\b", re.IGNORECASE)
+LINE_NUM_RE = re.compile(r"\bline\s+(\d+)\b", re.IGNORECASE)
+
+_GENERIC_ANCHOR_TOKENS = {
+    "error", "errors", "exception", "fatal", "failed", "failure", "warning", "traceback",
+    "file", "line", "module", "named", "command", "not", "found", "such", "from", "import",
+    "code", "exit", "status", "return", "returned", "daemon", "response", "available",
+    "already", "use", "using", "listen", "address", "unexpected", "character", "after",
+    "continuation", "invalid", "syntax", "defined", "did", "you", "forget", "most", "recent",
+    "call", "last", "the", "and", "for", "with", "that", "this", "are", "was", "were",
+    "cannot", "unable", "could", "would", "should", "refused", "denied", "missing",
+    "python", "python3", "bash", "zsh", "sh", "env", "cd", "ls", "mkdir", "cp", "rm",
+    "cat", "echo", "true", "false", "usr", "bin", "local", "users", "desktop", "tmp",
+    "var", "etc", "home", "src", "lib", "test", "tests", "scripts", "unittest", "discover",
+    "run", "dev", "build", "check", "start", "exec", "string", "stdin", "stdout", "stderr",
+}
+
+# Bilingual error-class -> domain vocabulary bridges so an English CLI error can match a
+# genuine Chinese root-cause explanation without accepting unrelated summary bullets.
+_DOMAIN_BRIDGES: List[Tuple[re.Pattern[str], Tuple[str, ...]]] = [
+    (
+        re.compile(r"(?:eaddrinuse|address already in use|ports? are not available|port\s+\d+.*in use)", re.IGNORECASE),
+        ("端口", "占用", "映射", "监听", "port", "bind", "listen"),
+    ),
+    (
+        re.compile(r"(?:modulenotfounderror|importerror|no module named|cannot find module)", re.IGNORECASE),
+        (
+            "未安装", "没装", "缺少依赖", "缺少模块", "找不到模块", "第三方依赖", "依赖包",
+            "模块路径", "pythonpath", "editable", "venv", "virtualenv", "site-packages",
+            "pip", "uv", "pyyaml", "sys.path", "绕过.*依赖",
+        ),
+    ),
+    (
+        re.compile(r"(?:command not found|not recognized as an internal)", re.IGNORECASE),
+        ("未安装", "找不到命令", "环境变量", "path", "可执行文件"),
+    ),
+    (
+        re.compile(r"(?:permission denied|eacces|operation not permitted)", re.IGNORECASE),
+        ("权限", "chmod", "可执行位", "可执行权限", "sudo", "拒绝访问", "permission"),
+    ),
+    (
+        re.compile(r"(?:\btls\b|\bx509\b|certificate|\bssl\b|econnrefused|timed out)", re.IGNORECASE),
+        ("证书", "代理", "信任链", "tls", "ssl", "x509", "cert", "proxy", "超时", "断连"),
+    ),
+    (
+        re.compile(r"(?:failed to get:\s*-?\d+|publickey|keychain|authentication|passphrase|\berror:\s*40[13]\b)", re.IGNORECASE),
+        ("钥匙串", "凭据", "口令", "ssh", "https", "remote", "token", "鉴权", "认证", "公钥", "私钥", "passphrase", "keychain"),
+    ),
+    (
+        re.compile(r"(?:sqlite3|database is locked|operationalerror|integrityerror)", re.IGNORECASE),
+        ("sqlite", "wal", "busy_timeout", "锁库", "数据库锁", "并发写", "pragma", "外键"),
+    ),
+]
+
+_STDLIB_OR_NOISE_PATHS = (
+    "/library/frameworks/python.framework/",
+    "/system/library/",
+    "/usr/lib/python",
+    "/usr/local/lib/python",
+    "site-packages/",
+    "dist-packages/",
+)
 
 
 def _state_path(store: MemoryStore) -> Path:
@@ -186,7 +267,11 @@ def _extract_command_line(content: str) -> str:
 
 
 def _decode_tool_arg(value: Any) -> str:
-    """Transcript tool-call args are JSON-encoded strings (e.g. '"ls -la"')."""
+    """Transcript tool-call args are JSON-encoded strings (e.g. '"ls -la"').
+
+    Truncated transcript fields may cut off the closing quote, leaving a raw
+    string that starts with `"` and contains escaped `\\n`/`\\"` sequences.
+    """
     if isinstance(value, str):
         try:
             decoded = json.loads(value)
@@ -194,6 +279,16 @@ def _decode_tool_arg(value: Any) -> str:
                 return decoded
         except (ValueError, TypeError):
             pass
+        if value.startswith('"'):
+            inner = value[1:-1] if (len(value) >= 2 and value.endswith('"')) else value[1:]
+            inner = (
+                inner.replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+            )
+            return inner
         return value
     return "" if value is None else str(value)
 
@@ -205,9 +300,123 @@ def _clean_markdown(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _distill_fix_note(final_reply: str) -> str:
-    """Keep only reply sentences that state a cause or a fix (never the opening chatter)."""
-    picked: List[str] = []
+def _is_ephemeral_script_typo(cmd: str, err_snippet: str, output: str = "") -> bool:
+    """Filter throwaway syntax/name typos inside ad-hoc inline one-liners (`python -c`, heredocs, `node -e`)."""
+    if not EPHEMERAL_TYPO_ERR_RE.search(err_snippet or ""):
+        return False
+    if INLINE_SCRIPT_RE.search(cmd or ""):
+        return True
+    if 'File "<string>"' in (output or "") or 'File "<stdin>"' in (output or ""):
+        return True
+    return False
+
+
+def _match_term(term: str, text_lower: str, *, allow_substring: bool = False) -> bool:
+    if not term:
+        return False
+    if term.isascii():
+        if allow_substring and len(term) >= 4 and term.isalpha():
+            return term in text_lower
+        if term.isdigit():
+            return bool(re.search(rf"(?<!\d){re.escape(term)}(?!\d)", text_lower))
+        return bool(re.search(rf"(?<![a-z0-9_]){re.escape(term)}(?![a-z0-9_])", text_lower))
+    if ".*" in term:
+        return bool(re.search(term, text_lower))
+    return term in text_lower
+
+
+def _extract_symptom_anchors(err_snippet: str, failed_cmd: str = "") -> Tuple[List[str], List[str]]:
+    """Extract (exact_anchors, substring_anchors) strictly from the error symptom."""
+    err = err_snippet or ""
+    exact: List[str] = []
+    substr: List[str] = []
+
+    def _add(target: List[str], tok: str) -> None:
+        t = tok.strip().lower().strip("'\"`.,:;()[]")
+        if len(t) < 2 or t in _GENERIC_ANCHOR_TOKENS:
+            return
+        if t not in target:
+            target.append(t)
+
+    # 1. Quoted missing module/package names: e.g. No module named 'yaml' or 'my_pkg.core'
+    for m in QUOTED_MOD_RE.finditer(err):
+        mod = m.group(1).strip()
+        for part in [mod] + mod.split("."):
+            clean = part.strip().lower()
+            if len(clean) >= 4 and clean.isalpha():
+                _add(substr, clean)
+            else:
+                _add(exact, clean)
+
+    # 2. Missing executable after `command not found: <cmd>`
+    m_cmd = CMD_NOT_FOUND_RE.search(err)
+    if m_cmd:
+        _add(exact, m_cmd.group(1))
+
+    # 3. Specific ports or numeric error codes (excluding `line N` numbers)
+    line_nums = set(LINE_NUM_RE.findall(err))
+    for m in PORT_OR_ERRNO_RE.finditer(err):
+        num = m.group(1)
+        if num not in line_nums:
+            _add(exact, num)
+
+    # 4. Specific error codes / phrases / hostnames / basenames inside err_snippet
+    for phrase in (
+        "eaddrinuse", "enoent", "eacces", "econnrefused", "etimedout",
+        "x509", "permission denied", "database is locked", "sqlite3",
+    ):
+        if phrase in err.lower():
+            _add(exact, phrase)
+
+    for m in re.finditer(r"\b([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)\b", err):
+        host_or_file = m.group(1).lower()
+        if not host_or_file.startswith(("traceback", "file")):
+            _add(exact, host_or_file)
+
+    # 5. Quoted symbol/value names inside AssertionError / KeyError / etc.
+    if re.search(r"\b(?:AssertionError|KeyError|AttributeError|ValueError)\b", err):
+        for m in re.finditer(r"['\"]([A-Za-z_][A-Za-z0-9_.\-]{2,})['\"]", err):
+            _add(exact, m.group(1))
+
+    return exact, substr
+
+
+def _domain_bridge_terms(err_snippet: str, failed_cmd: str = "") -> List[str]:
+    """Return bilingual domain terms corresponding to the error class (empty for generic syntax/assertion errors)."""
+    probe = f"{err_snippet or ''}\n{failed_cmd or ''}"
+    terms: List[str] = []
+    for pat, vocab in _DOMAIN_BRIDGES:
+        if pat.search(probe):
+            for term in vocab:
+                if term not in terms:
+                    terms.append(term)
+    return terms
+
+
+def _sentence_relevance(
+    sentence: str,
+    exact_anchors: List[str],
+    substr_anchors: List[str],
+    bridge_terms: List[str],
+) -> Tuple[int, int]:
+    """Return (direct_hits, bridge_hits) measuring whether `sentence` actually explains the symptom."""
+    low = (sentence or "").lower()
+    direct = 0
+    for tok in exact_anchors:
+        if _match_term(tok, low, allow_substring=False):
+            direct += 1
+    for tok in substr_anchors:
+        if _match_term(tok, low, allow_substring=True):
+            direct += 1
+    bridge = 0
+    for term in bridge_terms:
+        if _match_term(term, low, allow_substring=False):
+            bridge += 1
+    return direct, bridge
+
+
+def _iter_reply_sentences(final_reply: str) -> List[str]:
+    sentences: List[str] = []
     in_code = False
     for raw_line in (final_reply or "").splitlines():
         stripped = raw_line.strip()
@@ -218,15 +427,67 @@ def _distill_fix_note(final_reply: str) -> str:
             continue
         for sent in SENTENCE_SPLIT_RE.split(raw_line):
             s = _clean_markdown(sent)
-            if len(s) < 8 or not CAUSE_FIX_RE.search(s):
+            if len(s) >= 8:
+                sentences.append(s)
+    return sentences
+
+
+def _score_and_distill_fix_note(
+    final_reply: str,
+    *,
+    err_snippet: str = "",
+    failed_cmd: str = "",
+) -> Tuple[int, str]:
+    """Distill cause/fix sentences from `final_reply` that are coherent with `(err_snippet, failed_cmd)`.
+
+    When `err_snippet` and `failed_cmd` are omitted, falls back to unscoped cause/fix extraction
+    for backwards compatibility.
+    """
+    sentences = _iter_reply_sentences(final_reply)
+    if not sentences:
+        return 0, ""
+
+    if not err_snippet and not failed_cmd:
+        picked: List[str] = []
+        for s in sentences:
+            if not CAUSE_FIX_RE.search(s):
                 continue
             if s not in picked:
                 picked.append(s)
             if len(picked) >= 2:
                 break
-        if len(picked) >= 2:
-            break
-    return " ".join(picked)[:260]
+        return (1 if picked else 0), " ".join(picked)[:260]
+
+    exact_anchors, substr_anchors = _extract_symptom_anchors(err_snippet, failed_cmd)
+    bridge_terms = _domain_bridge_terms(err_snippet, failed_cmd)
+
+    scored: List[Tuple[int, int, str]] = []  # (score, original_idx, sentence)
+    for idx, s in enumerate(sentences):
+        if not CAUSE_FIX_RE.search(s):
+            continue
+        direct, bridge = _sentence_relevance(s, exact_anchors, substr_anchors, bridge_terms)
+        if direct >= 1 or bridge >= 2:
+            score = direct * 3 + bridge
+            scored.append((score, idx, s))
+
+    if not scored:
+        return 0, ""
+
+    # Pick up to 2 highest-scoring relevant sentences, preserving their original reply order.
+    top = sorted(scored, key=lambda item: (-item[0], item[1]))[:2]
+    top.sort(key=lambda item: item[1])
+    best_score = sum(item[0] for item in top)
+    picked_unique: List[str] = []
+    for _, _, s in top:
+        if s not in picked_unique:
+            picked_unique.append(s)
+    return best_score, " ".join(picked_unique)[:260]
+
+
+def _distill_fix_note(final_reply: str, *, err_snippet: str = "", failed_cmd: str = "") -> str:
+    """Keep only reply sentences that state a cause or a fix (never unrelated summary bullets)."""
+    _, note = _score_and_distill_fix_note(final_reply, err_snippet=err_snippet, failed_cmd=failed_cmd)
+    return note
 
 
 def _is_real_failure(code: Any, cmd: str) -> bool:
@@ -240,16 +501,25 @@ def _is_real_failure(code: Any, cmd: str) -> bool:
 
 
 FILE_ANCHOR_RE = re.compile(
-    r'(?:File\s+"([^"]+)"|(?<![A-Za-z0-9_])((?:\./|\.\./|[\w.\-]+/)*[\w\-]+\.(?:py|ts|tsx|js|jsx|mjs|json|ya?ml|toml|sh|sql|css|html|go|rs|java))\b)'
+    r'(?:File\s+"([^"]+)"|(?<![A-Za-z0-9_/.])((?:(?:/|\./|\.\./)?(?:[\w.\-]+/)*)[\w\-]+\.(?:py|ts|tsx|js|jsx|mjs|json|ya?ml|toml|sh|sql|css|html|go|rs|java))\b)'
 )
+
+
+def _is_usable_file_anchor(candidate: str) -> bool:
+    c = (candidate or "").strip()
+    if not c or c.startswith(("http://", "https://", "<")):
+        return False
+    low = c.lower()
+    if any(noise in low for noise in _STDLIB_OR_NOISE_PATHS):
+        return False
+    return True
 
 
 def _extract_file_anchor(cmd: str, output: str) -> str:
     for text in (output or "", cmd or ""):
-        m = FILE_ANCHOR_RE.search(text)
-        if m:
+        for m in FILE_ANCHOR_RE.finditer(text):
             candidate = (m.group(1) or m.group(2) or "").strip()
-            if candidate and not candidate.startswith("http"):
+            if _is_usable_file_anchor(candidate):
                 return candidate[:100]
     return ""
 
@@ -259,20 +529,28 @@ def _extract_pitfall_with_evidence(turn_steps: List[Dict[str, Any]]) -> Optional
     failed_steps: List[Tuple[str, Dict[str, Any]]] = []
     recovered = False
     final_reply = ""
-    pending_cmds: List[str] = []
+    # Track tool calls per PLANNER_RESPONSE batch so backgrounded (RUNNING) or INVALID tool
+    # steps consume their own slot instead of permanently shifting later run_command bindings.
+    batch_tool_calls: List[Dict[str, Any]] = []
 
     for step in turn_steps:
         stype = step.get("type")
         if stype == "PLANNER_RESPONSE":
-            for tc in step.get("tool_calls") or []:
-                if str(tc.get("name") or "") == "run_command":
-                    pending_cmds.append(_decode_tool_arg((tc.get("args") or {}).get("CommandLine")))
+            tcs = step.get("tool_calls") or []
+            if tcs:
+                batch_tool_calls = list(tcs)
             if step.get("content"):
                 final_reply = str(step.get("content"))
-        elif stype == "GENERIC" and "exit_code" in step:
+        elif stype == "GENERIC":
+            tc = batch_tool_calls.pop(0) if batch_tool_calls else None
+            if "exit_code" not in step:
+                continue
             code = step.get("exit_code")
             content = str(step.get("content") or "")
-            cmd = pending_cmds.pop(0) if pending_cmds else _extract_command_line(content)
+            if tc is not None and str(tc.get("name") or "") == "run_command":
+                cmd = _decode_tool_arg((tc.get("args") or {}).get("CommandLine"))
+            else:
+                cmd = _extract_command_line(content)
             if _is_real_failure(code, cmd):
                 failed_steps.append((cmd, step))
             elif code == 0 and failed_steps:
@@ -282,23 +560,33 @@ def _extract_pitfall_with_evidence(turn_steps: List[Dict[str, Any]]) -> Optional
         return None
     if not PITFALL_SIGNAL_RE.search(final_reply):
         return None
+    if contains_secret(final_reply):
+        return None
 
-    err_snippet = ""
-    failed_cmd = ""
-    failed_output = ""
+    # Evaluate every failed step and pair each only with sentences in `final_reply` that
+    # genuinely explain THAT failure; pick the highest-scoring coherent match.
+    best_candidate: Optional[Tuple[int, str, str, str, str]] = None  # (score, cmd, out, err, fix_note)
     for cmd, err_step in failed_steps:
         out = str(err_step.get("content") or "")
         err_snippet = _extract_error_snippet(out)
-        if err_snippet:
-            failed_cmd = cmd
-            failed_output = out
-            break
-    if not err_snippet or contains_secret(err_snippet) or contains_secret(final_reply) or contains_secret(failed_cmd):
+        if not err_snippet:
+            continue
+        if contains_secret(err_snippet) or contains_secret(cmd):
+            continue
+        if _is_ephemeral_script_typo(cmd, err_snippet, out):
+            continue
+        score, fix_note = _score_and_distill_fix_note(
+            final_reply, err_snippet=err_snippet, failed_cmd=cmd
+        )
+        if not fix_note or score <= 0:
+            continue
+        if best_candidate is None or score > best_candidate[0]:
+            best_candidate = (score, cmd, out, err_snippet, fix_note)
+
+    if best_candidate is None:
         return None
 
-    fix_note = _distill_fix_note(final_reply)
-    if not fix_note:
-        return None
+    _, failed_cmd, failed_output, err_snippet, fix_note = best_candidate
 
     ev_parts: List[str] = []
     if failed_cmd:
@@ -356,7 +644,9 @@ def _covered_by_existing(
         if (len(probe) >= 12 and probe in body) or int(h.get("specific_match_count", 0)) >= 4:
             return True
     similar = store.find_similar(
-        title=title or err_snippet,
+        # Auto-captured titles are synthetic (`踩坑自动捕获: <raw error>`) and artificially
+        # depress title_dice against human-curated Chinese titles; compare on body content.
+        title="",
         content=content or err_snippet,
         category="pitfall",
         scope=scope,
@@ -449,6 +739,109 @@ def process_transcript(payload: Dict[str, Any]) -> Dict[str, int]:
     store = MemoryStore()
     with _collector_lock(store):
         return _process_locked(store, transcript_path, payload, counts)
+
+
+CD_TARGET_RE = re.compile(r"""(?:^|[;&|]\s*)cd\s+(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))""")
+
+
+def _parse_evidence_anchors(evidence: str) -> Tuple[str, str]:
+    """Extract (failed_cmd, file_anchor) stored in `cmd: ... | file: ... | err: ...`."""
+    failed_cmd = ""
+    file_anchor = ""
+    for part in (evidence or "").split(" | "):
+        stripped = part.strip()
+        if stripped.startswith("cmd:") and not failed_cmd:
+            failed_cmd = stripped[4:].strip()
+        elif stripped.startswith("file:") and not file_anchor:
+            file_anchor = stripped[5:].strip()
+    return failed_cmd, file_anchor
+
+
+def _infer_turn_scope(
+    turn: List[Dict[str, Any]],
+    base_scope: str,
+    *,
+    failed_cmd: str = "",
+    file_anchor: str = "",
+) -> str:
+    """When the workspace is a non-Git parent folder containing multiple repos,
+    infer the specific child Git repo touched by the failure or turn tool calls.
+    """
+    if not base_scope or base_scope == "global":
+        return base_scope
+    base_path = Path(base_scope).expanduser().resolve()
+    if (base_path / ".git").exists():
+        return base_scope
+
+    def _child_git_repo(raw_path: str) -> Optional[str]:
+        cleaned = (raw_path or "").strip().strip("'\"")
+        if not cleaned or cleaned.startswith(("-", "$", "~", "http://", "https://", "<")):
+            return None
+        cand = Path(cleaned)
+        if not cand.is_absolute():
+            cand = base_path / cand
+        try:
+            cand = cand.resolve()
+        except OSError:
+            return None
+        try:
+            if os.path.commonpath([str(base_path), str(cand)]) != str(base_path):
+                return None
+        except ValueError:
+            return None
+        if cand == base_path:
+            return None
+        probe = cand
+        while not probe.exists() and probe != base_path and probe.parent != probe:
+            probe = probe.parent
+        if probe == base_path:
+            return None
+        repo = resolve_git_root(probe)
+        try:
+            if repo != base_path and os.path.commonpath([str(base_path), str(repo)]) == str(base_path):
+                if (repo / ".git").exists():
+                    return str(repo)
+        except ValueError:
+            return None
+        return None
+
+    # 1. File anchor extracted directly from the error output or command.
+    if file_anchor:
+        hit = _child_git_repo(file_anchor)
+        if hit:
+            return hit
+
+    # 2. `cd <dir>` targets inside the failing command.
+    if failed_cmd:
+        for m in CD_TARGET_RE.finditer(failed_cmd):
+            target = m.group(1) or m.group(2) or m.group(3) or ""
+            hit = _child_git_repo(target)
+            if hit:
+                return hit
+
+    # 3. Tool-call paths and `cd` targets across the turn (only if unambiguous: exactly 1 child repo).
+    touched_repos: List[str] = []
+    for step in turn:
+        if step.get("type") != "PLANNER_RESPONSE":
+            continue
+        for tc in step.get("tool_calls") or []:
+            name = str(tc.get("name") or "")
+            args = tc.get("args") or {}
+            if name in ("edit_file", "write_file", "read_file"):
+                raw_p = _decode_tool_arg(args.get("Path") or args.get("TargetFile"))
+                hit = _child_git_repo(raw_p)
+                if hit and hit not in touched_repos:
+                    touched_repos.append(hit)
+            elif name == "run_command":
+                cmd = _decode_tool_arg(args.get("CommandLine"))
+                for m in CD_TARGET_RE.finditer(cmd):
+                    target = m.group(1) or m.group(2) or m.group(3) or ""
+                    hit = _child_git_repo(target)
+                    if hit and hit not in touched_repos:
+                        touched_repos.append(hit)
+    if len(touched_repos) == 1:
+        return touched_repos[0]
+    return base_scope
 
 
 def _process_locked(
@@ -566,7 +959,9 @@ def _process_locked(
         pitfall = _extract_pitfall_with_evidence(turn)
         if pitfall:
             key, title, content, err_snippet, evidence = pitfall
-            if _covered_by_existing(store, key, err_snippet, project_scope, title=title, content=content):
+            ev_cmd, ev_file = _parse_evidence_anchors(evidence)
+            pitfall_scope = _infer_turn_scope(turn, project_scope, failed_cmd=ev_cmd, file_anchor=ev_file)
+            if _covered_by_existing(store, key, err_snippet, pitfall_scope, title=title, content=content):
                 continue
             _, action = store.save(
                 category="pitfall",
@@ -574,7 +969,7 @@ def _process_locked(
                 title=title,
                 content=content,
                 evidence=evidence,
-                scope=project_scope,
+                scope=pitfall_scope,
                 tags=["auto-captured"],
                 importance=AUTO_PITFALL_IMPORTANCE,
                 respect_tombstones=True,

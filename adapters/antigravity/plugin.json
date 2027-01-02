@@ -2,7 +2,7 @@
   "name": "memory-vault",
   "displayName": "Memory Vault",
   "description": "Local zero-dependency cross-conversation memory for AI coding agents: SQLite FTS5, two-stage observation pool, evidence verification, free-text similarity dedup, cold auto-archiving (★5 exempt), compaction sync, SHA-256 tombstones, and a pure-Python Sidecar Web UI.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "列出你目前记住的所有偏好和踩坑记录",

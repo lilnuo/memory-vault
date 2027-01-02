@@ -118,6 +118,22 @@ JUNK = [
     _turn("curl -H 'Authorization: Bearer sk-live-secret-token-1234567890abcdef' https://api.example.com", 22,
           "curl: (22) The requested URL returned error: 401",
           "根因是旧的 API token 已过期，改用环境变量里的新 token 解决。"),
+    # Real dogfooding junk #9: chained command hits setuptools missing, final summary explains unrelated UI change
+    _turn("cd repo && cp lib/sidecar.py pkg/sidecar.py && python3 -c 'import setuptools'", 1,
+          'Traceback (most recent call last):\n  File "<string>", line 1, in <module>\nModuleNotFoundError: No module named \'setuptools\'',
+          "Sidecar 防误删保护：pkg/sidecar.py 的清空按钮改为 4 秒内二次内联确认。"),
+    # Real dogfooding junk #10: `node` missing in check step, final summary explains unrelated CSS fix in app.js
+    _turn("node --check src/app.js && python3 build.py", 127,
+          "zsh:1: command not found: node",
+          "修复乱码字符源头：在 app.js 里把 esc() 改成纯 CSS 组件渲染。"),
+    # Real dogfooding junk #11: ephemeral inline python -c syntax typo
+    _turn("python3 -c 'print(\\\"hi\\\")'", 1,
+          'File "<string>", line 1\nSyntaxError: unexpected character after line continuation character',
+          "之前进度条未重置导致第 2 阶段直接飙到 100%，已改用阶段独立计数。"),
+    # Real dogfooding junk #12: normal TDD unittest AssertionError with unrelated release summary
+    _turn("PYTHONPATH=src python3 -m unittest discover -s tests", 1,
+          "AssertionError: 'branch_learn' != 'branch_build_fix'",
+          "新增自包含夹具与只读基准 build_fix_v1.json，用于防止回归导致单测失败。"),
 ]
 
 DUPLICATE = [

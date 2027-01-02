@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memory-vault"
-version = "1.4.0"
+version = "1.4.1"
 description = "Local-First MCP Agent Memory Engine: zero-dependency SQLite FTS5, two-stage observation pool, pluggable reranker, evidence verification, cold auto-archiving, and loopback Web UI."
 readme = "README.md"
 license = { file = "LICENSE" }

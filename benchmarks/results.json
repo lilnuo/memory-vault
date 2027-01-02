@@ -1,20 +1,20 @@
 {
   "benchmark_type": "controlled_offline_benchmark",
   "python_version": "3.12.10",
-  "total_eval_samples": 88,
+  "total_eval_samples": 93,
   "pitfall_capture": {
     "corpus": {
       "good": 6,
-      "junk": 8,
+      "junk": 12,
       "duplicate_of_curated": 2,
-      "total": 16
+      "total": 20
     },
     "v1.3.0": {
       "good_captured": 6,
-      "junk_captured": 7,
+      "junk_captured": 9,
       "duplicates_captured": 2,
-      "precision_pct": 40.0,
-      "auto_entries_in_startup_index": 15,
+      "precision_pct": 35.3,
+      "auto_entries_in_startup_index": 17,
       "stray_home_git_scope": "<TMP>/fake_home"
     },
     "v1.4.0": {
@@ -148,7 +148,7 @@
     {
       "id": "BF-02",
       "title": "两条报错签名完全不同的自动踩坑因回复模板重合被误合并",
-      "repro_input": "EADDRINUSE :::5173 vs fatal: unable to access repo (shared Chinese fix boilerplate)",
+      "repro_input": "EADDRINUSE :::5173 vs bind: address already in use on port 5432 (shared Chinese fix boilerplate)",
       "pre_fix_behavior": "v1.4.0 M1 初期对自动踩坑直接启用无条件正文相似归并，导致第二条不同报错被误覆盖/跳过。",
       "root_cause": "自动踩坑已按报错签名哈希键入，正文去重未区分“人工精修覆盖”与“自动条目报错签名比对”。",
       "fix": "`_covered_by_existing` 对自动条目要求报错特征命中才判定覆盖，保留人工精修的语义去重能力。",
@@ -171,11 +171,20 @@
       "root_cause": "新增字段未同步纳入 `contains_secret`，短文本未限制最小特征交集数。",
       "fix": "存储层统一校验 `title+content+evidence` 密钥正则，并对 `<2` 特征交集做上限封顶。",
       "regression_passed": true
+    },
+    {
+      "id": "BF-05",
+      "title": "长 Turn 中间报错与最终无关功能总结张冠李戴（兼 `INVALID`/`RUNNING` 命令队列错位）",
+      "repro_input": "INVALID tool + `zsh: command not found: node` + unrelated CSS summary (`把 esc() 改成...`)",
+      "pre_fix_behavior": "v1.3.1–v1.4.0 在 32 份真实对话（326 Turn）中产出 11 条自动踩坑，其中 10 条现象与根因完全错配，且 `RUNNING`/`INVALID` 无 `exit_code` 导致后续命令绑定永久移位。",
+      "root_cause": "`_distill_fix_note` 仅按 `CAUSE_FIX_RE` 盲摘前两句未校验与报错的相关性；`pending_cmds` FIFO 未消费无 `exit_code` 的工具结果。",
+      "fix": "按 `PLANNER_RESPONSE` 批次 1:1 绑定工具结果，屏蔽一次性内联脚本语法手滑，并要求解释句通过报错锚点/双语领域桥接一致性门控。",
+      "regression_passed": true
     }
   ],
   "hook_latency_ms_median": {
-    "SessionStart": 102.2,
-    "PreInvocation": 104.9,
-    "Stop_async_detach": 66.5
+    "SessionStart": 160.2,
+    "PreInvocation": 147.9,
+    "Stop_async_detach": 145.3
   }
 }

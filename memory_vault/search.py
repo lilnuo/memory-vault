@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 from memory_vault.db import row_to_dict
@@ -15,6 +16,7 @@ from memory_vault.tokenizer import (
     extract_query_terms,
     normalize_scope,
     quote_fts_term,
+    resolve_effective_home,
 )
 
 
@@ -54,6 +56,7 @@ class BigramDecayReranker:
         now_dt: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         ref_now = now_dt or datetime.now(timezone.utc)
+        norm_scopes = {normalize_scope(s) for s in scopes} if scopes else set()
         for item in candidates:
             specific_count = int(item.get("specific_match_count", 0))
             match_count = int(item.get("match_count", 0))
@@ -63,7 +66,10 @@ class BigramDecayReranker:
             age_days = _days_since(item.get("last_accessed_at") or item.get("updated_at"), ref_now)
             recency_bonus = 0.6 if int(item["importance"]) >= 5 else (0.6 / (1.0 + age_days / 90.0))
             hit_bonus = min(0.8, math.log1p(max(0, int(item.get("hit_count", 0)))) * 0.3)
-            scope_bonus = 0.55 if (scopes and item["scope"] != "global") else 0.0
+            if norm_scopes and item["scope"] != "global":
+                scope_bonus = 0.55 if item["scope"] in norm_scopes else 0.40
+            else:
+                scope_bonus = 0.0
 
             item["rank_score"] = (
                 specific_count * 2.4
@@ -83,10 +89,15 @@ class BigramDecayReranker:
 DEFAULT_RERANKER = BigramDecayReranker()
 
 
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def build_scope_filter_clause(
     scopes: Optional[Sequence[str]],
     *,
     include_global: bool = True,
+    include_child_scopes: bool = False,
 ) -> Tuple[str, List[Any]]:
     if not scopes:
         return "", []
@@ -95,10 +106,33 @@ def build_scope_filter_clause(
         ns = normalize_scope(s)
         if ns not in normalized:
             normalized.append(ns)
-    if include_global and "global" not in normalized:
-        normalized.append("global")
-    placeholders = ",".join("?" for _ in normalized)
-    return f"m.scope IN ({placeholders})", normalized
+    exact_scopes = list(normalized)
+    if include_global and "global" not in exact_scopes:
+        exact_scopes.append("global")
+
+    placeholders = ",".join("?" for _ in exact_scopes)
+    clauses: List[str] = [f"m.scope IN ({placeholders})"]
+    params: List[Any] = list(exact_scopes)
+
+    if include_child_scopes:
+        home = resolve_effective_home()
+        for ns in normalized:
+            if ns == "global":
+                continue
+            p = Path(ns)
+            if p == Path("/") or (home is not None and p == home):
+                continue
+            # Only descend from non-Git parent workspace folders, never across sibling repos.
+            if (p / ".git").exists():
+                continue
+            prefix = _escape_like(ns.rstrip("/"))
+            if prefix:
+                clauses.append("m.scope LIKE ? ESCAPE '\\'")
+                params.append(f"{prefix}/%")
+
+    if len(clauses) == 1:
+        return clauses[0], params
+    return f"({' OR '.join(clauses)})", params
 
 
 def search_in_conn(
@@ -108,6 +142,7 @@ def search_in_conn(
     category: Optional[str] = None,
     scopes: Optional[Sequence[str]] = None,
     include_global: bool = True,
+    include_child_scopes: bool = False,
     limit: int = 8,
     drop_stopwords: bool = False,
     exclude_ids: Optional[Iterable[int]] = None,
@@ -136,7 +171,11 @@ def search_in_conn(
         clauses.append("m.category = ?")
         params.append(cat)
 
-    scope_sql, scope_params = build_scope_filter_clause(scopes, include_global=include_global)
+    scope_sql, scope_params = build_scope_filter_clause(
+        scopes,
+        include_global=include_global,
+        include_child_scopes=include_child_scopes,
+    )
     if scope_sql:
         clauses.append(scope_sql)
         params.extend(scope_params)
@@ -252,3 +291,121 @@ def find_similar_in_conn(
             scored.append(entry)
     scored.sort(key=lambda r: (r["similarity"], r["importance"], r["updated_at"]), reverse=True)
     return scored[: max(1, min(20, int(limit)))]
+
+
+def list_memories_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    category: Optional[str] = None,
+    scopes: Optional[Sequence[str]] = None,
+    include_global: bool = True,
+    include_child_scopes: bool = False,
+    min_importance: int = 1,
+    only_auto: bool = False,
+    include_archived: bool = False,
+    only_archived: bool = False,
+    limit: Optional[int] = 30,
+) -> List[Dict[str, Any]]:
+    clauses: List[str] = ["m.importance >= ?"]
+    params: List[Any] = [max(1, min(5, int(min_importance)))]
+
+    if only_archived:
+        clauses.append("m.archived_at IS NOT NULL")
+    elif not include_archived:
+        clauses.append("m.archived_at IS NULL")
+
+    if category:
+        cat = category.strip().lower()
+        if cat not in VALID_CATEGORIES:
+            raise ValueError(f"Invalid category '{category}'")
+        clauses.append("m.category = ?")
+        params.append(cat)
+
+    if only_auto:
+        clauses.append("(',' || m.tags || ',') LIKE '%,auto-captured,%'")
+
+    scope_sql, scope_params = build_scope_filter_clause(
+        scopes,
+        include_global=include_global,
+        include_child_scopes=include_child_scopes,
+    )
+    if scope_sql:
+        clauses.append(scope_sql)
+        params.extend(scope_params)
+
+    where = " AND ".join(clauses)
+    order_sql = (
+        "m.archived_at DESC, m.importance DESC, m.updated_at DESC"
+        if only_archived
+        else "CASE WHEN m.scope != 'global' THEN 0 ELSE 1 END, m.importance DESC, m.updated_at DESC"
+    )
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = "LIMIT ?"
+        params.append(max(1, min(2000, int(limit))))
+
+    rows = conn.execute(
+        f"SELECT m.* FROM memories m WHERE {where} ORDER BY {order_sql} {limit_sql}",
+        params,
+    ).fetchall()
+    return [row_to_dict(r) for r in rows]
+
+
+def select_startup_bundle(
+    candidates: List[Dict[str, Any]],
+    *,
+    max_pinned: int = 8,
+    max_index: int = 20,
+    max_chars: int = 2200,
+    now_dt: Optional[datetime] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    ref_now = now_dt or datetime.now(timezone.utc)
+    cat_order = {"preference": 0, "pitfall": 1, "decision": 2, "context": 3}
+
+    def sort_key(m: Dict[str, Any]) -> Tuple[Any, ...]:
+        age = _days_since(m["last_accessed_at"] or m["updated_at"], ref_now)
+        decay = 1.0 / (1.0 + age / 90.0)
+        scope_bonus = 1.0 if m["scope"] != "global" else 0.0
+        score = m["importance"] * 2.0 + scope_bonus + decay + min(1.0, math.log1p(m["hit_count"]) * 0.3)
+        return (-score, cat_order.get(m["category"], 9), -int(m["id"]))
+
+    def is_auto(m: Dict[str, Any]) -> bool:
+        return "auto-captured" in (m.get("tags") or [])
+
+    pinned_pool = sorted([m for m in candidates if m["importance"] >= 5], key=sort_key)
+    index_pool = sorted(
+        [
+            m
+            for m in candidates
+            if m["importance"] == 4 or (m["importance"] == 3 and m["scope"] != "global" and not is_auto(m))
+        ],
+        key=sort_key,
+    )
+
+    pinned_full: List[Dict[str, Any]] = []
+    used_chars = 0
+    for item in pinned_pool:
+        if len(pinned_full) >= max_pinned:
+            break
+        entry_len = len(item["title"]) + len(item["content"]) + 60
+        if pinned_full and used_chars + entry_len > max_chars:
+            index_pool.insert(0, item)
+            continue
+        pinned_full.append(item)
+        used_chars += entry_len
+
+    indexed: List[Dict[str, Any]] = []
+    seen_ids = {m["id"] for m in pinned_full}
+    for item in index_pool:
+        if item["id"] in seen_ids:
+            continue
+        if len(indexed) >= max_index:
+            break
+        line_len = len(item["title"]) + 45
+        if used_chars + line_len > max_chars + 900:
+            break
+        indexed.append(item)
+        seen_ids.add(item["id"])
+        used_chars += line_len
+
+    return pinned_full, indexed

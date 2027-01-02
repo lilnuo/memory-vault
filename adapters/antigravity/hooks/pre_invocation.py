@@ -75,6 +75,7 @@ def main() -> None:
             already_injected = set()
             pinned_full, indexed = store.get_startup_bundle(
                 scopes=scopes,
+                include_child_scopes=True,
                 max_pinned=8,
                 max_index=20,
                 max_chars=2200,
@@ -89,6 +90,7 @@ def main() -> None:
                 user_input,
                 scopes=scopes,
                 include_global=True,
+                include_child_scopes=True,
                 limit=6,
                 drop_stopwords=True,
                 exclude_ids=already_injected,

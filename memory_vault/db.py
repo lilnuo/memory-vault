@@ -2,14 +2,22 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from memory_vault.logger import log_event
-from memory_vault.tokenizer import resolve_effective_home, tokenize_for_index
+from memory_vault.tokenizer import (
+    content_hash,
+    normalize_scope,
+    normalize_tags,
+    resolve_effective_home,
+    tokenize_for_index,
+    utc_now_iso,
+)
 
 SCHEMA_VERSION = 5
 
@@ -211,9 +219,69 @@ def _create_base_tables(conn: sqlite3.Connection) -> None:
     )
 
 
+def _is_schema_ready_readonly(db_path: Path) -> bool:
+    """Return True when the database already matches SCHEMA_VERSION with no pending hygiene work.
+
+    Runs strictly read-only without PRAGMA journal_mode=WAL, BEGIN IMMEDIATE, or UPDATE statements,
+    so read-only hooks (SessionStart / PreInvocation) never contend for an exclusive write lock.
+    """
+    if not db_path.is_file():
+        return False
+    try:
+        if db_path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=15000;")
+        user_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+        if user_version < SCHEMA_VERSION:
+            return False
+        mem_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        required_cols = {"evidence", "archived_at", "protected", "source_doc", "revision", "idempotency_key"}
+        if not required_cols.issubset(mem_cols):
+            return False
+        fts_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(memories_fts)").fetchall()
+        }
+        if "header_tokens" not in fts_cols:
+            return False
+        has_mem = conn.execute("SELECT 1 FROM memories LIMIT 1").fetchone() is not None
+        if has_mem:
+            has_fts = conn.execute("SELECT 1 FROM memories_fts LIMIT 1").fetchone() is not None
+            if not has_fts:
+                return False
+        home = resolve_effective_home()
+        if home is not None:
+            home_str = str(home)
+            has_home_mem = (
+                conn.execute("SELECT 1 FROM memories WHERE scope = ? LIMIT 1", (home_str,)).fetchone()
+                is not None
+            )
+            if has_home_mem:
+                return False
+            has_home_obs = (
+                conn.execute("SELECT 1 FROM observations WHERE scope = ? LIMIT 1", (home_str,)).fetchone()
+                is not None
+            )
+            if has_home_obs:
+                return False
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
 def init_schema(db_path: Path) -> None:
     """Initialize SQLite WAL mode and execute incremental `PRAGMA user_version` migrations."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_schema_ready_readonly(db_path):
+        return
     last_err: Optional[Exception] = None
     for attempt in range(8):
         conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
@@ -319,3 +387,333 @@ def init_schema(db_path: Path) -> None:
             conn.close()
     if last_err is not None:
         raise last_err
+
+
+def save_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    is_tombstoned_fn: Callable[..., bool],
+    find_similar_fn: Callable[..., List[Dict[str, Any]]],
+    category: str,
+    title: str,
+    content: str,
+    scope: Optional[str] = "global",
+    key: Optional[str] = None,
+    memory_id: Optional[int] = None,
+    tags: Optional[Any] = None,
+    importance: int = 3,
+    evidence: Optional[str] = None,
+    respect_tombstones: bool = False,
+    on_similar: str = "ignore",
+    similarity_threshold: float = 0.58,
+    protected: Optional[bool] = None,
+    source_doc: Optional[str] = None,
+    revision: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    allow_protected_update: bool = False,
+) -> Tuple[Dict[str, Any], str]:
+    """Persist, update, conflict-check, or similarity-merge one memory row inside a transaction."""
+    cat = (category or "").strip().lower()
+    clean_title = (title or "").strip()
+    clean_content = (content or "").strip()
+    ev_text = (evidence or "").strip()[:500] if evidence is not None else ""
+    c_hash = content_hash(clean_content)
+    t_hash = content_hash(clean_title) if len(clean_title) >= 8 else ""
+
+    if respect_tombstones and is_tombstoned_fn(conn, clean_content, clean_title if len(clean_title) >= 8 else None):
+        return {"skipped": True, "reason": "tombstoned", "title": clean_title}, "skipped"
+
+    clean_scope = normalize_scope(scope)
+    clean_key = (key or "").strip().lower() or None
+    clean_tags = normalize_tags(tags)
+    clean_imp = max(1, min(5, int(importance)))
+    sim_mode = (on_similar or "ignore").strip().lower()
+    clean_source = (source_doc or "").strip() if source_doc is not None else None
+    clean_rev = (revision or "").strip() if revision is not None else None
+    clean_idem = (idempotency_key or "").strip() or None
+    now = utc_now_iso()
+
+    if clean_idem:
+        idem_row = conn.execute(
+            "SELECT * FROM memories WHERE idempotency_key = ?",
+            (clean_idem,),
+        ).fetchone()
+        if idem_row is not None:
+            return row_to_dict(idem_row), "idempotent_hit"
+
+    if not respect_tombstones:
+        hashes_to_clear = [h for h in (c_hash, t_hash) if h]
+        if hashes_to_clear:
+            conn.execute(
+                f"DELETE FROM tombstones WHERE hash IN ({','.join('?' for _ in hashes_to_clear)})",
+                hashes_to_clear,
+            )
+
+    existing = None
+    if memory_id is not None:
+        existing = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+        if existing is None:
+            raise ValueError(f"Memory #{int(memory_id)} not found")
+    if existing is None and clean_key:
+        existing = conn.execute("SELECT * FROM memories WHERE key = ?", (clean_key,)).fetchone()
+    if existing is None:
+        existing = conn.execute(
+            "SELECT * FROM memories WHERE scope = ? AND category = ? AND lower(title) = lower(?)",
+            (clean_scope, cat, clean_title),
+        ).fetchone()
+
+    if existing is not None:
+        if respect_tombstones and existing["archived_at"]:
+            return {"skipped": True, "reason": "archived", "title": clean_title}, "skipped"
+
+        existing_keys = existing.keys()
+        existing_protected = bool(existing["protected"]) if "protected" in existing_keys else False
+        existing_source = (existing["source_doc"] or "") if "source_doc" in existing_keys else ""
+        existing_rev = (existing["revision"] or "") if "revision" in existing_keys else ""
+        existing_idem = existing["idempotency_key"] if "idempotency_key" in existing_keys else None
+
+        if existing_protected and not allow_protected_update:
+            has_new_rev = bool(clean_rev and clean_rev != existing_rev)
+            same_source_ok = (not existing_source) or (not clean_source) or (clean_source == existing_source)
+            if not (has_new_rev and same_source_ok):
+                return {
+                    "blocked": True,
+                    "reason": "protected_memory",
+                    "id": int(existing["id"]),
+                    "key": existing["key"],
+                    "title": existing["title"],
+                    "source_doc": existing_source,
+                    "revision": existing_rev,
+                }, "blocked_protected"
+
+        row_id = int(existing["id"])
+        merged_key = clean_key if memory_id is not None else (clean_key or existing["key"])
+        merged_evidence = existing["evidence"] if evidence is None else ev_text
+        if protected is None:
+            merged_protected = 1 if existing_protected else 0
+        elif existing_protected and not allow_protected_update:
+            merged_protected = 1
+        else:
+            merged_protected = 1 if protected else 0
+        merged_source = existing_source if clean_source is None else (clean_source or existing_source)
+        merged_rev = existing_rev if clean_rev is None else (clean_rev or existing_rev)
+        merged_idem = clean_idem or existing_idem
+        conn.execute(
+            """
+            UPDATE memories
+            SET key = ?, category = ?, scope = ?, title = ?, content = ?,
+                evidence = ?, tags = ?, importance = ?, updated_at = ?, archived_at = NULL,
+                protected = ?, source_doc = ?, revision = ?, idempotency_key = ?
+            WHERE id = ?
+            """,
+            (
+                merged_key, cat, clean_scope, clean_title, clean_content,
+                merged_evidence, clean_tags, clean_imp, now,
+                merged_protected, merged_source, merged_rev, merged_idem, row_id,
+            ),
+        )
+        sync_fts(conn, row_id, merged_key, clean_title, clean_content, clean_tags, cat, merged_evidence)
+        action = "updated"
+    else:
+        similar_matches: List[Dict[str, Any]] = []
+        if sim_mode in ("merge", "conflict"):
+            similar_matches = find_similar_fn(
+                conn,
+                title=clean_title,
+                content=clean_content,
+                category=cat,
+                scope=clean_scope,
+                include_global=(clean_scope != "global"),
+                threshold=similarity_threshold,
+                limit=5,
+            )
+
+        same_scope_sim = [m for m in similar_matches if m["scope"] == clean_scope or m["scope"] == "global"]
+        if sim_mode == "conflict" and same_scope_sim:
+            return {
+                "conflict": True,
+                "reason": "similar_memory_exists",
+                "title": clean_title,
+                "similar": [
+                    {
+                        "id": m["id"],
+                        "key": m["key"],
+                        "title": m["title"],
+                        "scope": m["scope"],
+                        "importance": m["importance"],
+                        "similarity": m["similarity"],
+                    }
+                    for m in same_scope_sim[:3]
+                ],
+            }, "conflict"
+
+        merge_target = None
+        if sim_mode == "merge" and same_scope_sim:
+            same_exact = [m for m in same_scope_sim if m["scope"] == clean_scope]
+            cand = same_exact[0] if same_exact else (same_scope_sim[0] if clean_scope == "global" else None)
+            if cand is not None:
+                merge_target = conn.execute("SELECT * FROM memories WHERE id = ?", (int(cand["id"]),)).fetchone()
+
+        if merge_target is not None:
+            mt_keys = merge_target.keys()
+            mt_protected = bool(merge_target["protected"]) if "protected" in mt_keys else False
+            if mt_protected and not allow_protected_update:
+                return {
+                    "blocked": True,
+                    "reason": "protected_memory",
+                    "id": int(merge_target["id"]),
+                    "key": merge_target["key"],
+                    "title": merge_target["title"],
+                    "source_doc": (merge_target["source_doc"] or "") if "source_doc" in mt_keys else "",
+                    "revision": (merge_target["revision"] or "") if "revision" in mt_keys else "",
+                }, "blocked_protected"
+            row_id = int(merge_target["id"])
+            merged_key = merge_target["key"] or clean_key
+            merged_imp = max(int(merge_target["importance"]), clean_imp)
+            existing_tags_list = [t for t in (merge_target["tags"] or "").split(",") if t]
+            incoming_tags_list = [t for t in clean_tags.split(",") if t]
+            existing_is_curated = "auto-captured" not in existing_tags_list
+            incoming_is_auto = "auto-captured" in incoming_tags_list
+            combined_tags = list(existing_tags_list)
+            for t in incoming_tags_list:
+                if t == "auto-captured" and existing_is_curated:
+                    continue
+                if t not in combined_tags:
+                    combined_tags.append(t)
+            merged_tags = ",".join(combined_tags)
+
+            old_ev = (merge_target["evidence"] or "").strip()
+            if old_ev and ev_text and ev_text.lower() not in old_ev.lower():
+                merged_evidence = f"{old_ev} | {ev_text}"[:500]
+            else:
+                merged_evidence = old_ev or ev_text
+
+            norm_old = re.sub(r"\s+", " ", (merge_target["content"] or "").strip().lower())
+            norm_new = re.sub(r"\s+", " ", clean_content.lower())
+            target_is_redline = int(merge_target["importance"]) >= 5 and clean_imp < 5
+            if target_is_redline or (existing_is_curated and incoming_is_auto):
+                merged_title = merge_target["title"]
+                merged_content = merge_target["content"]
+            elif norm_new in norm_old:
+                merged_title = merge_target["title"]
+                merged_content = merge_target["content"]
+            elif norm_old in norm_new:
+                merged_title = clean_title
+                merged_content = clean_content
+            else:
+                merged_title = merge_target["title"]
+                merged_content = clean_content if len(clean_content) >= len(merge_target["content"]) else merge_target["content"]
+
+            conn.execute(
+                """
+                UPDATE memories
+                SET key = ?, title = ?, content = ?, evidence = ?, tags = ?,
+                    importance = ?, updated_at = ?, archived_at = NULL
+                WHERE id = ?
+                """,
+                (merged_key, merged_title, merged_content, merged_evidence, merged_tags, merged_imp, now, row_id),
+            )
+            sync_fts(conn, row_id, merged_key, merged_title, merged_content, merged_tags, merge_target["category"], merged_evidence)
+            action = "merged"
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO memories(
+                    key, category, scope, title, content, evidence, tags, importance,
+                    created_at, updated_at, protected, source_doc, revision, idempotency_key
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_key, cat, clean_scope, clean_title, clean_content, ev_text, clean_tags, clean_imp,
+                    now, now, 1 if protected else 0, clean_source or "", clean_rev or "", clean_idem,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+            sync_fts(conn, row_id, clean_key, clean_title, clean_content, clean_tags, cat, ev_text)
+            action = "created"
+
+    row = conn.execute("SELECT * FROM memories WHERE id = ?", (row_id,)).fetchone()
+    return row_to_dict(row), action
+
+
+def promote_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    memory_id: int,
+    importance: int = 4,
+) -> Optional[Dict[str, Any]]:
+    row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+    if row is None:
+        return None
+    tags = [t for t in (row["tags"] or "").split(",") if t and t != "auto-captured"]
+    new_tags = ",".join(tags)
+    new_imp = max(int(row["importance"]), max(1, min(5, int(importance))))
+    now = utc_now_iso()
+    conn.execute(
+        "UPDATE memories SET tags = ?, importance = ?, updated_at = ?, archived_at = NULL WHERE id = ?",
+        (new_tags, new_imp, now, row["id"]),
+    )
+    sync_fts(conn, row["id"], row["key"], row["title"], row["content"], new_tags, row["category"], row["evidence"] or "")
+    updated = conn.execute("SELECT * FROM memories WHERE id = ?", (row["id"],)).fetchone()
+    return row_to_dict(updated)
+
+
+def delete_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    add_tombstone_fn: Callable[..., Optional[str]],
+    memory_id: Optional[int] = None,
+    key: Optional[str] = None,
+    forget: bool = False,
+    force: bool = False,
+) -> Optional[Dict[str, Any]]:
+    if memory_id is None and not (key and key.strip()):
+        raise ValueError("Provide either id or key to delete a memory")
+    if memory_id is not None:
+        row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+    else:
+        row = conn.execute("SELECT * FROM memories WHERE key = ?", (key.strip().lower(),)).fetchone()
+    if row is None:
+        return None
+    if ("protected" in row.keys() and bool(row["protected"])) and not force:
+        raise ValueError("Refused to delete protected memory without force=True.")
+
+    if forget:
+        now = utc_now_iso()
+        add_tombstone_fn(conn, row["content"], row["title"][:100], now_iso=now)
+        if len((row["title"] or "").strip()) >= 8:
+            add_tombstone_fn(conn, row["title"], row["title"][:100], now_iso=now)
+
+    conn.execute("DELETE FROM memories WHERE id = ?", (row["id"],))
+    conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (row["id"],))
+    deleted = row_to_dict(row)
+    deleted["forgotten"] = bool(forget)
+    return deleted
+
+
+def query_by_source_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    source_doc: str,
+    revision: Optional[str] = None,
+    include_archived: bool = False,
+    limit: int = 100,
+) -> List[Dict[str, Any]]:
+    """Bidirectional provenance lookup: find all memories derived from `source_doc`."""
+    clean_source = (source_doc or "").strip()
+    if not clean_source:
+        return []
+    clauses = ["source_doc = ?"]
+    params: List[Any] = [clean_source]
+    if revision is not None and str(revision).strip():
+        clauses.append("revision = ?")
+        params.append(str(revision).strip())
+    if not include_archived:
+        clauses.append("archived_at IS NULL")
+    params.append(max(1, min(500, int(limit))))
+    rows = conn.execute(
+        f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY importance DESC, updated_at DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [row_to_dict(r) for r in rows]

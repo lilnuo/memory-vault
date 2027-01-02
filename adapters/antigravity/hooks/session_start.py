@@ -40,6 +40,7 @@ def main() -> None:
         scopes = extract_scopes(payload)
         pinned_full, indexed = store.get_startup_bundle(
             scopes=scopes,
+            include_child_scopes=True,
             max_pinned=8,
             max_index=20,
             max_chars=2200,

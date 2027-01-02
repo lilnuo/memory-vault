@@ -1,4 +1,4 @@
-# Memory Vault — Local-First MCP Agent Memory Engine (`v1.4.0`)
+# Memory Vault — Local-First MCP Agent Memory Engine (`v1.4.1`)
 
 A **zero-dependency**, local-first persistent memory engine for AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any stdio **MCP client**). Built strictly on the Python 3.9+ standard library (`sqlite3` WAL + multi-column FTS5 + `RotatingFileHandler` + loopback HTTP Web UI) — installs in under 3 minutes with zero third-party packages, zero vector-DB ops, and zero extra LLM calls.
 
@@ -31,7 +31,7 @@ flowchart TB
 
     subgraph Concurrency["Multi-Process Concurrency & Storage Boundary (lib/db.py)"]
         direction LR
-        TX["PRAGMA journal_mode=WAL (init once)\nPRAGMA foreign_keys=ON\nBEGIN IMMEDIATE Single-Conn Tx"] --> DB[("memories.db\nPRAGMA user_version=4")]
+        TX["PRAGMA journal_mode=WAL (init once)\nPRAGMA foreign_keys=ON\nBEGIN IMMEDIATE Single-Conn Tx"] --> DB[("memories.db\nPRAGMA user_version=5")]
         TX -->|"PID+UUID .tmp +\nos.replace()"| MD["MEMORIES.md\n(Full Mirror)"]
         LOG["lib/logger.py\nRotatingFileHandler JSONL\n5 MB x 2"] -.-> DB
     end
@@ -48,7 +48,10 @@ flowchart TB
 - `memory_vault/search.py` (`lib/search.py`): Multi-column FTS5 (`header_tokens`, `body_tokens`) reading pre-tokenized columns directly without per-hit regex re-tokenization, plus the pluggable `Reranker` Protocol (`BigramDecayReranker` default).
 - `memory_vault/facets.py` (`lib/facets.py`): Temporary-qualifier filter, canonical developer facets, `pitfall`/`decision` evidence verification (`warn | stage | reject`), and weighted Dice/containment similarity scoring.
 - `memory_vault/logger.py` (`lib/logger.py`): Stdlib `RotatingFileHandler` structured JSONL logger (`~/.gemini/memory-vault/memory-vault.log`, 5 MB × 2), strictly isolated from `stdout`.
-- `memory_vault/store.py` (`lib/store.py`): Thin `MemoryStore` facade covering CRUD, atomic single-transaction `observe()` promotion, similarity dedup/merge (`★5` redline protected), cold auto-archiving (`★5` exempt), whitelisted Markdown export, and anonymized `runtime_report()`.
+- `memory_vault/observations.py`: SHA-256 tombstone guards and atomic two-stage observation pool state machine.
+- `memory_vault/archive.py`: Cold auto-archiving lifecycle (`★5` exempt), purge/restore, vault stats, and strictly anonymized runtime reports.
+- `memory_vault/mirror.py`: PID+UUID atomic Markdown mirror writes, export path whitelisting, and Markdown rendering.
+- `memory_vault/store.py` (`lib/store.py`): Thin `MemoryStore` facade delegating to `db`, `tokenizer`, `search`, `observations`, `archive`, and `mirror`, with lock-upgrade-safe hit tracking and downward multi-repo parent scope queries.
 - `memory_vault/sidecar.py` + `memory_vault/static/{index.html,style.css,app.js}`: Zero-build loopback Web UI with DNS-rebinding `Host` guard, timing-safe token auth, JSON CSRF guard, `reqSeq` out-of-order polling protection, and 400/500 error separation.
 - `adapters/antigravity/`: Decoupled Antigravity plugin adapter (Lifecycle Hooks, Sidecar manifest, plugin metadata).
 

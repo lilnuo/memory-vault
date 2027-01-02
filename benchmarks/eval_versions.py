@@ -350,13 +350,13 @@ def run_boundary_failure_gallery(tmp_p: Path) -> List[Dict[str, Any]]:
         {"step_index": 2, "type": "GENERIC", "exit_code": 1, "content": "Command exited with code 1.\nError: EADDRINUSE: address already in use :::5173"},
         {"step_index": 3, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("npm run dev -- --port 5174")}}]},
         {"step_index": 4, "type": "GENERIC", "exit_code": 0, "content": "Command exited with code 0.\nready"},
-        {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "根因是 5173 端口被旧进程占用，改用 5174 端口解决。", "tool_calls": []},
-        {"step_index": 10, "type": "USER_INPUT", "content": "<USER_REQUEST>拉代码</USER_REQUEST>"},
-        {"step_index": 11, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("git fetch origin")}}]},
-        {"step_index": 12, "type": "GENERIC", "exit_code": 128, "content": "Command exited with code 128.\nfatal: unable to access repo"},
-        {"step_index": 13, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("git fetch ssh-origin")}}]},
+        {"step_index": 5, "type": "PLANNER_RESPONSE", "content": "根因是 5173 端口被本机旧进程占用，改用新端口解决。", "tool_calls": []},
+        {"step_index": 10, "type": "USER_INPUT", "content": "<USER_REQUEST>起数据库</USER_REQUEST>"},
+        {"step_index": 11, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("docker compose up")}}]},
+        {"step_index": 12, "type": "GENERIC", "exit_code": 1, "content": "Command exited with code 1.\nbind: address already in use on port 5432"},
+        {"step_index": 13, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("docker compose up -d")}}]},
         {"step_index": 14, "type": "GENERIC", "exit_code": 0, "content": "Command exited with code 0.\nok"},
-        {"step_index": 15, "type": "PLANNER_RESPONSE", "content": "根因是 5173 端口被旧进程占用，改用 5174 端口解决。", "tool_calls": []},
+        {"step_index": 15, "type": "PLANNER_RESPONSE", "content": "根因是 5432 端口被本机旧进程占用，改用新端口解决。", "tool_calls": []},
     ]
     tr2.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in turns2) + "\n", encoding="utf-8")
     os.environ["MEMORY_VAULT_DB"] = str(db2)
@@ -372,7 +372,7 @@ def run_boundary_failure_gallery(tmp_p: Path) -> List[Dict[str, Any]]:
     cases.append({
         "id": "BF-02",
         "title": "两条报错签名完全不同的自动踩坑因回复模板重合被误合并",
-        "repro_input": "EADDRINUSE :::5173 vs fatal: unable to access repo (shared Chinese fix boilerplate)",
+        "repro_input": "EADDRINUSE :::5173 vs bind: address already in use on port 5432 (shared Chinese fix boilerplate)",
         "pre_fix_behavior": "v1.4.0 M1 初期对自动踩坑直接启用无条件正文相似归并，导致第二条不同报错被误覆盖/跳过。",
         "root_cause": "自动踩坑已按报错签名哈希键入，正文去重未区分“人工精修覆盖”与“自动条目报错签名比对”。",
         "fix": "`_covered_by_existing` 对自动条目要求报错特征命中才判定覆盖，保留人工精修的语义去重能力。",
@@ -418,6 +418,36 @@ def run_boundary_failure_gallery(tmp_p: Path) -> List[Dict[str, Any]]:
         "root_cause": "新增字段未同步纳入 `contains_secret`，短文本未限制最小特征交集数。",
         "fix": "存储层统一校验 `title+content+evidence` 密钥正则，并对 `<2` 特征交集做上限封顶。",
         "regression_passed": ok4,
+    })
+
+    # Case 5: Real dogfooding multi-step turn pairing unrelated summary bullets with intermediate errors
+    from hooks import bg_collect as _bg  # local import to avoid cycle
+    bf5_turn = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>修下前端乱码</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "content": None,
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": json.dumps("find . -maxdepth 2")}},
+                {"name": "run_command", "args": {"CommandLine": json.dumps("node --check src/app.js")}},
+            ],
+        },
+        {"step_index": 2, "type": "GENERIC", "status": "INVALID", "content": "Tool invalid"},
+        {"step_index": 3, "type": "GENERIC", "status": "DONE", "exit_code": 127, "content": "Command exited with code 127.\nzsh:1: command not found: node"},
+        {"step_index": 4, "type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "run_command", "args": {"CommandLine": json.dumps("python3 build.py")}}]},
+        {"step_index": 5, "type": "GENERIC", "status": "DONE", "exit_code": 0, "content": "Command exited with code 0.\nok"},
+        {"step_index": 6, "type": "PLANNER_RESPONSE", "content": "修复乱码字符源头：在 app.js 里把 esc() 改成纯 CSS 组件渲染。", "tool_calls": []},
+    ]
+    ok5 = _bg._extract_pitfall_with_evidence(bf5_turn) is None
+    cases.append({
+        "id": "BF-05",
+        "title": "长 Turn 中间报错与最终无关功能总结张冠李戴（兼 `INVALID`/`RUNNING` 命令队列错位）",
+        "repro_input": "INVALID tool + `zsh: command not found: node` + unrelated CSS summary (`把 esc() 改成...`)",
+        "pre_fix_behavior": "v1.3.1–v1.4.0 在 32 份真实对话（326 Turn）中产出 11 条自动踩坑，其中 10 条现象与根因完全错配，且 `RUNNING`/`INVALID` 无 `exit_code` 导致后续命令绑定永久移位。",
+        "root_cause": "`_distill_fix_note` 仅按 `CAUSE_FIX_RE` 盲摘前两句未校验与报错的相关性；`pending_cmds` FIFO 未消费无 `exit_code` 的工具结果。",
+        "fix": "按 `PLANNER_RESPONSE` 批次 1:1 绑定工具结果，屏蔽一次性内联脚本语法手滑，并要求解释句通过报错锚点/双语领域桥接一致性门控。",
+        "regression_passed": ok5,
     })
 
     return cases

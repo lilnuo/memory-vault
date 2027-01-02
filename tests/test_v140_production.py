@@ -20,7 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from hooks import bg_collect  # noqa: E402
-from memory_vault import cli as cli_mod  # noqa: E402
+from memory_vault import __version__, cli as cli_mod  # noqa: E402
 from memory_vault.store import MemoryStore  # noqa: E402
 
 
@@ -208,7 +208,7 @@ class CliAndMcpE2ETests(TempVaultMixin, unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         responses = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
         self.assertEqual(len(responses), 4)
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "1.4.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], __version__)
         tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
         self.assertIn("memory_archive", tool_names)
         self.assertEqual(len(tool_names), 10)

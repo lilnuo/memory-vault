@@ -2,6 +2,25 @@
 
 All notable changes to **Memory Vault** are documented here, along with quantitative trade-offs tracked in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
+## [v1.4.1] — Pitfall Coherence, Zero-Write-Lock Startup, Multi-Repo Scope & Store Modularization
+- **Auto-Pitfall Coherence & Transcript Binding (`adapters/antigravity/hooks/bg_collect.py`, `BF-05`)**:
+  - Replaced FIFO `pending_cmds` tracking with per-`PLANNER_RESPONSE` batch 1:1 pairing so `RUNNING` background tasks and `INVALID` tool steps no longer shift subsequent `run_command` bindings; improved truncated JSON tool-arg decoding.
+  - Filtered ephemeral inline script typos (`python -c`, heredocs, `node -e` `SyntaxError`/`NameError`), pseudo `<string>` / stdlib file anchors, and preserved leading `/` on absolute paths.
+  - Added symptom-anchor + bilingual error-domain bridge gating (`_score_and_distill_fix_note`) with multi-failure best-match selection so unrelated summary bullets are never paired with intermediate command errors.
+  - Fixed `ERROR_LINE_RE` (`address already in use`) and body-only similarity dedup for synthetic auto-captured titles in `_covered_by_existing()`.
+  - Added 7 regression tests (`tests/test_v141_pitfall_coherence.py`), fixed invalid fixture pairings in `tests/test_v131.py` and `BF-02`, expanded `benchmarks/pitfall_suite.py` (`N = 16 -> 20`), and archived `BF-05`.
+- **Zero-Write-Lock Startup Fast Path & Lock-Upgrade-Safe Hits (`memory_vault/db.py`, `memory_vault/store.py`)**:
+  - Added `_is_schema_ready_readonly()` fast path in `init_schema()` so steady-state read-only hooks (`SessionStart` / `PreInvocation`) verify `user_version`, FTS5 columns, non-empty FTS, and `$HOME` hygiene without executing `PRAGMA journal_mode=WAL`, `BEGIN IMMEDIATE`, or table-wide `UPDATE`s.
+  - Separated `hit_count` updates in `MemoryStore.search()` and `MemoryStore.get_many()` into dedicated `BEGIN IMMEDIATE` transactions (`_record_hits`), eliminating read→write lock-upgrade races; added optional `include_archived=True` filter to `get_many()`.
+- **Multi-Repo Parent Workspace Scope Inference & Discovery (`memory_vault/search.py`, `hooks/`)**:
+  - Added `include_child_scopes` support (with SQL `LIKE` escaping and strict non-Git / non-`$HOME` parent guards) to `build_scope_filter_clause`, `search`, `list_memories`, and `get_startup_bundle`; enabled in `session_start.py` and `pre_invocation.py` while keeping sibling Git repos isolated.
+  - Added `_infer_turn_scope()` in `bg_collect.py` to attribute auto-captured pitfalls inside a non-Git parent workspace directly to the touched child Git repository (`file:` anchor → failing `cd` → unambiguous turn tool paths).
+- **Store Modularization (`memory_vault/observations.py`, `archive.py`, `mirror.py`, `store.py`)**:
+  - Extracted tombstone/observation state machine into `memory_vault/observations.py`, cold-archiving/stats/runtime-report logic into `memory_vault/archive.py`, and atomic Markdown mirror/export helpers into `memory_vault/mirror.py`, slimming `memory_vault/store.py` down from 1,394 lines to a focused facade.
+  - Preserved schema `v5` write-protection (`protected`), bidirectional provenance (`source_doc` / `revision` / `query_by_source`), and idempotency deduplication (`idempotency_key`) merged via PR #1, including v5 column checks in `_is_schema_ready_readonly()`.
+  - Added conversational transitional bigrams to `STOPWORDS` and `"方案"` to `GENERIC_CONTEXT_TERMS` to eliminate false-positive `PreInvocation` matches inside parent workspaces.
+  - Added `tests/test_v141_option_a.py` and replaced hardcoded version check in `tests/test_v140_production.py` with `memory_vault.__version__`.
+
 ## [v1.4.0] — Governance Loop, Cross-Client Packaging & Real-Scale Benchmarks (`N = 88`)
 - **Evidence Verification (`memory_vault/facets.py`, `memory_vault/store.py`, `hooks/bg_collect.py`)**:
   - Added smooth auto-migrated `evidence` column on `memories` (indexed in FTS5, guarded against secrets, rendered in `MEMORIES.md`, editable in Sidecar UI).
