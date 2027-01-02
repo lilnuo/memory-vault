@@ -14,6 +14,7 @@ VALID_CATEGORIES = ("preference", "pitfall", "decision", "context")
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 TOKEN_SPLIT_RE = re.compile(r"[A-Za-z0-9_.\-/]+|[\u4e00-\u9fff\u3400-\u4dbf]+")
 SUBTOKEN_SPLIT_RE = re.compile(r"[_\-./]+")
+WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 # Hard credential/secret guard enforced at storage layer.
 SECRET_PATTERNS = [
@@ -45,6 +46,28 @@ STOPWORDS = {
     "would", "should", "will", "just", "very", "more", "some", "any", "all",
     "please", "help", "me", "how", "what", "why", "when", "where", "which",
     "next", "step", "good", "looks", "continue", "also", "then", "now", "here",
+    "he", "she", "they", "them", "their", "his", "her", "its", "our", "us", "him",
+    "who", "whom", "whose", "these", "those", "there", "every", "each", "either",
+    "neither", "both", "few", "many", "much", "most", "other", "another", "such",
+    "same", "own",
+    "have", "has", "had", "having", "am", "being", "may", "might", "must", "shall",
+    "ve", "ll", "re", "don", "doesn", "didn", "won", "wouldn", "couldn", "shouldn",
+    "isn", "aren", "wasn", "weren", "haven", "hasn", "hadn", "cannot", "cant",
+    "about", "above", "after", "again", "against", "around", "as", "because",
+    "before", "below", "between", "but", "by", "down", "during", "from", "if",
+    "into", "off", "once", "only", "out", "over", "since", "so", "than", "through",
+    "under", "until", "up", "while", "still", "already", "yet", "ever", "too",
+    "quite", "really", "actually", "probably", "maybe", "lately", "recently",
+    "often", "sometimes",
+    "get", "got", "getting", "make", "made", "making", "take", "took", "taking",
+    "give", "gave", "keep", "kept", "let", "put", "go", "going", "went", "gone",
+    "come", "came", "see", "saw", "seen", "know", "knew", "think", "thought",
+    "want", "need", "use", "used", "using", "try", "tried", "trying", "find",
+    "found", "look", "looking", "feel", "feeling", "seem", "tell", "told", "ask",
+    "asked", "say", "said", "like", "bit", "lot", "thing", "things", "way",
+    "long", "time", "times", "day", "days", "okay", "ok", "yes", "no", "hey",
+    "hi", "hello", "thanks", "thank", "tips", "ideas", "advice", "recommend",
+    "suggest", "different",
     "的", "了", "是", "在", "我", "你", "他", "她", "它", "们", "吗", "呢",
     "吧", "啊", "哦", "嗯", "这", "那", "个", "一", "有", "和", "与", "或",
     "就", "都", "也", "还", "很", "太", "帮", "帮我", "看看", "一下", "什么",
@@ -72,6 +95,12 @@ GENERIC_CONTEXT_TERMS = {
     "解决", "默认", "自动", "手动", "本地", "后台", "调用", "用量", "记忆",
     "偏好", "踩坑", "规则", "插件", "面板", "方案",
     "failed", "verify", "state", "status", "sidecar", "tcp", "pass", "passes", "cleanly",
+    "new", "old", "first", "last", "week", "weeks", "month", "months", "year", "years",
+    "service", "work", "working", "issue", "issues", "problem", "problems", "question",
+    "answer", "name", "start", "started", "list", "set", "add", "show", "type",
+    "version", "default", "value", "values", "line", "lines", "output", "input",
+    "mode", "option", "options", "command", "commands", "script", "scripts", "server",
+    "client", "local", "remote",
     "生效", "不生", "找不", "不到", "无法", "异常", "泄漏", "泄露", "时文",
 }
 
@@ -171,6 +200,14 @@ def normalize_scope(scope: Optional[str]) -> str:
     cleaned = scope.strip()
     if not cleaned or cleaned.lower() == "global":
         return "global"
+    if os.name != "nt" and (WINDOWS_ABS_PATH_RE.match(cleaned) or cleaned.startswith("\\\\")):
+        win_norm = cleaned.replace("/", "\\")
+        if win_norm.startswith("\\\\"):
+            rest = re.sub(r"\\+", r"\\", win_norm[2:]).rstrip("\\")
+            return f"\\\\{rest}" if rest else "\\\\"
+        drive = win_norm[0].upper()
+        rest = re.sub(r"\\+", r"\\", win_norm[2:]).rstrip("\\")
+        return f"{drive}:{rest}" if rest else f"{drive}:\\"
     return str(resolve_git_root(Path(cleaned)))
 
 

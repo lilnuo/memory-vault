@@ -16,7 +16,7 @@ COMMAND_ANCHOR_RE = re.compile(
     r"(?:`[^`]{2,120}`|"
     r"\b(?:cmd|command)\s*[:=]\s*\S+|"
     r"(?:^|[\s(`'\"])(?:\./|~/|/\w+/)[\w.\-/]+|"
-    r"\b(?:git|python3?|pip3?|uv|pnpm|npm|yarn|npx|node|docker|pytest|ruff|make|curl|ssh|chmod|systemctl|brew|cargo|go|rustc|sqlite3)\s+[A-Za-z0-9_.\-/]+)",
+    r"\b(?:git|python3?|pip3?|uv|pnpm|npm|yarn|npx|node|docker|pytest|ruff|make|curl|ssh|chmod|systemctl|brew|cargo|go|rustc|sqlite3|mvn|gradlew|psql|tsc|dotnet|powershell|pwsh|dos2unix|sysctl|createuser|taskkill)\s+[A-Za-z0-9_.\-/]+)",
     re.IGNORECASE,
 )
 PATH_OR_SYMBOL_ANCHOR_RE = re.compile(
@@ -28,8 +28,8 @@ PATH_OR_SYMBOL_ANCHOR_RE = re.compile(
     re.IGNORECASE,
 )
 ERROR_ANCHOR_RE = re.compile(
-    r"(?:\b(?:[A-Za-z]+(?:Error|Exception)|EADDRINUSE|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT|SIGTERM|SIGKILL|SEGFAULT)\b|"
-    r"\b(?:fatal|traceback|permission denied|command not found|no such file|address already in use|not trusted|exit\s*code\s*\d+|errno\s*-?\d+)\b|"
+    r"(?:\b(?:[A-Za-z]+(?:Error|Exception)|EADDRINUSE|ENOENT|EACCES|EPERM|ENOSPC|ECONNREFUSED|ETIMEDOUT|SIGTERM|SIGKILL|SEGFAULT|E\d{4}|TS\d{4,5})\b|"
+    r"\b(?:fatal|traceback|permission denied|command not found|not recognized|no such file|address already in use|data race|import cycle|exec format error|not trusted|exit\s*code\s*\d+|errno\s*-?\d+)\b|"
     r"(?:^|\s)-\d{4,6}\b|"
     r"(?:端口冲突|端口被.*占|证书校验失败|权限不足|无可执行|未匹配通配符|找不到模块|外键约束|时区默认|内存暴涨|断连|报错|失败))",
     re.IGNORECASE,
@@ -75,6 +75,8 @@ EXPLICIT_REMEMBER_PATTERNS = [
     re.compile(r"^(?:请)?(?:记住|记一下|帮我记(?:着|住)?)(?:一下)?[：:，,\s]*(.+)$"),
     re.compile(r"^(?:以后|往后|从现在起)(?:一律|必须|务必|永远)[：:，,\s]*(.+)$"),
     re.compile(r"^(?:please\s+)?(?:always\s+)?remember(?:\s+that)?[:,\s]+(.+)$", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?always\s+(.+)$", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)?(never\s+.+)$", re.IGNORECASE),
 ]
 
 # Canonical developer preference facets so paraphrases across distinct dialogs converge.
@@ -162,7 +164,8 @@ CANONICAL_FACETS: List[Tuple[str, str, str, List[str], re.Pattern[str]]] = [
 # Soft recurring preference indicators (routed to observation pool, never single-turn formal save).
 IMPLICIT_PREF_RE = re.compile(
     r"(?:(?<!读完)(?<!看完)(?<!写完)(?<!改完)以后(?!再说|再看|再定|再聊|吗)|平时|默认|一律|统一|我习惯|我偏好|不喜欢|喜欢用|别再|(?<!要)不要再|不要每次|别每次|尽量别|"
-    r"\b(?:i prefer|prefer using|my style|i usually|by default|don't ever|always use|never use)\b)",
+    r"\b(?:i prefer|prefer using|my style|i usually|by default|don't ever|always use|never use)\b|"
+    r"\b(?:don't|do not)\s+(?:use|add|include|put|write)\b)",
     re.IGNORECASE,
 )
 
@@ -174,7 +177,7 @@ def is_temporary_instruction(text: str) -> bool:
 def extract_explicit_remember(text: str) -> Optional[Tuple[str, str, str, List[str]]]:
     """Return (key, title, content, tags) only if the user issued an explicit remember command."""
     clean = (text or "").strip()
-    if not clean:
+    if not clean or clean.endswith(("?", "？")) or is_temporary_instruction(clean):
         return None
     for pat in EXPLICIT_REMEMBER_PATTERNS:
         m = pat.match(clean)
@@ -199,6 +202,8 @@ def classify_implicit_observation(text: str) -> Optional[Tuple[str, str, str, Li
     """
     clean = (text or "").strip(" 。；;，,")
     if not clean or len(clean) < 5 or len(clean) > 360:
+        return None
+    if clean.endswith(("?", "？")):
         return None
     if is_temporary_instruction(clean):
         return None

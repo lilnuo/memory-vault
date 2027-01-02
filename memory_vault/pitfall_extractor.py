@@ -13,7 +13,8 @@ AUTO_PITFALL_IMPORTANCE = 2  # below the SessionStart threshold (★3); recalled
 
 PITFALL_SIGNAL_RE = re.compile(
     r"(?:根因|原因|踩坑|避坑|冲突|权限|缺失|失败|报错|修复|解决|兼容|版本|"
-    r"root cause|workaround|fixed|conflict|permission denied|not found|incompatible|enoent|eaddrinuse)",
+    r"root cause|workaround|fixed|conflict|permission denied|not found|incompatible|enoent|eaddrinuse|"
+    r"exec format|data race|import cycle|enospc|eperm|cmdlet|crlf)",
     re.IGNORECASE,
 )
 
@@ -22,10 +23,22 @@ TRIVIAL_CMD_RE = re.compile(r"^\s*(?:ls|pwd|cat|head|tail|grep|rg|find|which|ech
 # Commands whose exit code 1 means "no match / differs", not an error.
 EXIT1_OK_CMD_RE = re.compile(r"(?:^|[;&|(]\s*)(?:diff|grep|egrep|fgrep|rg|cmp|test|\[)\s")
 
+# Specific error signatures preferred over generic summary lines (e.g. Gradle's `FAILURE: Build failed`).
+SPECIFIC_ERROR_LINE_RE = re.compile(
+    r"(?:error\[E\d{4}\]|error\s+TS\d{4,5}\b|\bFATAL:|WARNING:\s*DATA RACE|"
+    r"not recognized as the name of|import cycle not allowed|exec format error|"
+    r"\b(?:EPERM|ENOSPC|EADDRINUSE|ENOENT|EACCES|ECONNREFUSED|ETIMEDOUT)\b|"
+    r"\b(?:[A-Za-z_][\w.]*\.)?(?:[A-Za-z]+(?:Error|Exception)|AssertionError|KeyError|StopIteration)\s*:)",
+    re.IGNORECASE,
+)
+
 # A line must look like a genuine error to be recorded as the symptom (no fallback to random output).
 ERROR_LINE_RE = re.compile(
     r"(?:\berror\b|[A-Za-z]+(?:Error|Exception)\b|\bfatal\b|exception|traceback|denied|not found|no such file|\bcannot\b|can't|"
-    r"address already in use|\bfailed\b|\bfailure\b|refused|timed out|\bunable to\b|报错|失败|错误|找不到|拒绝|无法)",
+    r"address already in use|\bfailed\b|\bfailure\b|refused|timed out|\bunable to\b|"
+    r"not recognized as|data race|import cycle|not allowed|exec format error|crashloopbackoff|imagepullbackoff|oomkilled|"
+    r"\b(?:eperm|enospc|eacces|enoent|eaddrinuse|econnrefused|etimedout)\b|"
+    r"报错|失败|错误|找不到|拒绝|无法)",
     re.IGNORECASE,
 )
 EXC_LINE_RE = re.compile(r"^(?:[A-Za-z_][\w.]*(?:Error|Exception|Exit|Interrupt)|AssertionError|KeyError|StopIteration)\b:?")
@@ -42,7 +55,7 @@ CAUSE_FIX_RE = re.compile(
     re.IGNORECASE,
 )
 MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?;])\s*|\n+")
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?])\s*|\n+")
 
 # Ad-hoc inline scripts (python -c, heredocs, node -e, etc.) whose syntax/name typos are
 # ephemeral agent typing errors with zero cross-session reuse value.
@@ -111,6 +124,38 @@ _DOMAIN_BRIDGES: List[Tuple[re.Pattern[str], Tuple[str, ...]]] = [
         re.compile(r"(?:sqlite3|database is locked|operationalerror|integrityerror)", re.IGNORECASE),
         ("sqlite", "wal", "busy_timeout", "锁库", "数据库锁", "并发写", "pragma", "外键"),
     ),
+    (
+        re.compile(r"not recognized as the name of a cmdlet", re.IGNORECASE),
+        ("powershell", "cmdlet", "select-string", "未安装", "找不到命令", "path"),
+    ),
+    (
+        re.compile(r"(?:\\r|\bcrlf\b|bad interpreter)", re.IGNORECASE),
+        ("crlf", "shebang", "dos2unix", "line endings", "换行符", "lf"),
+    ),
+    (
+        re.compile(r"error\[e\d{4}\]", re.IGNORECASE),
+        ("rust", "cargo", "borrow", "moved", "clone", "crate", "dev-dependencies", "cargo.toml", "借用", "移动"),
+    ),
+    (
+        re.compile(r"(?:\bdata race\b|\bimport cycle\b)", re.IGNORECASE),
+        ("race", "mutex", "rwmutex", "concurrent", "circular", "import", "package", "shared", "竞态", "循环依赖"),
+    ),
+    (
+        re.compile(r"(?:unsupportedclassversionerror|nullpointerexception|classnotfoundexception|class file version)", re.IGNORECASE),
+        ("java", "jdk", "java_home", "bytecode", "null", "maven", "gradle", "版本"),
+    ),
+    (
+        re.compile(r"(?:error\s+ts\d{4,5}\b|\benospc\b|file watchers)", re.IGNORECASE),
+        ("tsconfig", "paths", "alias", "inotify", "watcher", "watchers", "max_user_watches", "enospc"),
+    ),
+    (
+        re.compile(r"(?:exec format error|crashloopbackoff|imagepullbackoff)", re.IGNORECASE),
+        ("docker", "platform", "amd64", "arm64", "arch", "架构", "镜像", "buildx"),
+    ),
+    (
+        re.compile(r"fatal:.*(?:role|database).*does not exist", re.IGNORECASE),
+        ("postgres", "postgresql", "psql", "role", "createuser", "database", "用户", "库不存在"),
+    ),
 ]
 
 _STDLIB_OR_NOISE_PATHS = (
@@ -131,6 +176,11 @@ def extract_error_snippet(content: str) -> str:
         for ln in reversed(lines):
             if EXC_LINE_RE.match(ln):
                 return ln[:180]
+    for ln in lines:
+        if ln.startswith("Traceback (most recent call last)") or ln.startswith('File "'):
+            continue
+        if SPECIFIC_ERROR_LINE_RE.search(ln):
+            return ln[:180]
     for ln in lines:
         if ln.startswith("Traceback (most recent call last)") or ln.startswith('File "'):
             continue
@@ -239,12 +289,45 @@ def extract_symptom_anchors(err_snippet: str, failed_cmd: str = "") -> Tuple[Lis
             _add(exact, num)
 
     # 4. Specific error codes / phrases / hostnames / basenames inside err_snippet
+    err_low = err.lower()
     for phrase in (
         "eaddrinuse", "enoent", "eacces", "econnrefused", "etimedout",
+        "eperm", "enospc", "data race", "import cycle", "exec format error",
+        "crashloopbackoff", "oomkilled", "not recognized", "file watchers",
         "x509", "permission denied", "database is locked", "sqlite3",
     ):
-        if phrase in err.lower():
+        if phrase in err_low:
             _add(exact, phrase)
+
+    # Rust (E0382) & TypeScript (TS2307) diagnostic codes
+    for m in re.finditer(r"\b((?:E\d{4}|TS\d{4,5}))\b", err):
+        _add(exact, m.group(1))
+
+    # Backticked identifiers (e.g. Rust `cfg`, `tokio`)
+    for m in re.finditer(r"`([A-Za-z_][A-Za-z0-9_.\-/]{1,40})`", err):
+        _add(exact, m.group(1))
+
+    # PowerShell missing term (`The term 'grep' is not recognized`)
+    m_ps = re.search(r"The term\s+'([^']+)'\s+is not recognized", err, re.IGNORECASE)
+    if m_ps:
+        _add(exact, m_ps.group(1))
+
+    # Named entity after role/database/table/crate/module/package/imports
+    for m in re.finditer(r"\b(?:role|database|table|crate|module|package|imports)\s+['\"`]?([@A-Za-z0-9_.\-/]+)['\"`]?", err, re.IGNORECASE):
+        _add(exact, m.group(1))
+
+    # Java / exception class names & `because <sym> is null`
+    for m in re.finditer(r"\b([A-Z][A-Za-z0-9]*(?:Error|Exception))\b", err):
+        _add(exact, m.group(1))
+    m_null = re.search(r"\bbecause\s+([A-Za-z_]\w*)\s+is\s+null\b", err, re.IGNORECASE)
+    if m_null:
+        _add(exact, m_null.group(1))
+
+    # Escaped \r in CRLF shebang errors (e.g. `'bash\r'`)
+    if "\\r" in err or "crlf" in err_low:
+        _add(exact, "crlf")
+        if "bash" in err_low:
+            _add(exact, "bash")
 
     for m in re.finditer(r"\b([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+)\b", err):
         host_or_file = m.group(1).lower()
@@ -368,9 +451,11 @@ def distill_fix_note(final_reply: str, *, err_snippet: str = "", failed_cmd: str
     return note
 
 
-def is_real_failure(code: Any, cmd: str) -> bool:
+def is_real_failure(code: Any, cmd: str, output: str = "") -> bool:
     if not isinstance(code, int) or code == 0:
         return False
+    if output and re.search(r"(?:command not found|not recognized as)", output, re.IGNORECASE):
+        return True
     if cmd and TRIVIAL_CMD_RE.match(cmd):
         return False
     if code == 1 and cmd and EXIT1_OK_CMD_RE.search(cmd):
@@ -438,7 +523,7 @@ def extract_pitfall_with_evidence(turn_steps: List[Dict[str, Any]]) -> Optional[
                 cmd = decode_tool_arg(args.get("CommandLine") or args.get("command"))
             else:
                 cmd = extract_command_line(content)
-            if is_real_failure(code, cmd):
+            if is_real_failure(code, cmd, content):
                 failed_steps.append((cmd, step))
             elif code == 0 and failed_steps:
                 recovered = True
