@@ -2,6 +2,24 @@
 
 All notable changes to **Memory Vault** are documented here, along with quantitative trade-offs tracked in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
+## [v1.6.0] — Cross-Client Ecosystem, Bidirectional Markdown Sync, Opt-in Reflect/Consolidate & Hotspot Slim-Down
+- **MCP `resources` Support & Dispatch Decomposition (`memory_vault/mcp_server.py`)**:
+  - Advertised `capabilities.resources` in `initialize` and implemented `resources/list` (`memory://index`, `memory://mirror`, `memory://stats`), `resources/templates/list` (`memory://item/{id}`, `memory://scope/{name}`), and `resources/read` (returning JSON-RPC `-32002` on missing items or unknown URIs).
+  - Refactored `_handle_tool_call` into focused per-tool functions routed via `_TOOL_HANDLERS`.
+- **First-Class Claude Code Adapter (`adapters/claude-code/`, `cli.py`)**:
+  - Added drop-in lifecycle hooks (`session_start.py`, `user_prompt_submit.py`, `stop_collector.py`, `bg_collect_claude.py`, `settings.snippet.json`, `README.md`) reusing shared `is_contextually_relevant`, `pitfall_extractor`, and optional `reflect`.
+  - Extended `memory-vault-cli client-config --client claude-code --with-hooks` to emit both MCP and hooks configuration snippets.
+- **Bidirectional `MEMORIES.md` Hash Protection & `sync-md` (`memory_vault/mirror.py`, `store.py`, `cli.py`)**:
+  - Serialized mirror hash checks and atomic writes under `mirror.lock` with `vault_meta["last_mirror_sha256"]` so manual edits to `MEMORIES.md` are preserved (`mirror_dirty="1"` + preview written to `MEMORIES.vault.md`) instead of silently overwritten.
+  - Added `parse_markdown_entries()`, `sync_from_markdown()` (enforcing secret and `protected` guards unless `--force`), `memory-vault-cli sync-md [--file PATH] [--dry-run] [--force]`, `export --force`, and `mirror_dirty` in `doctor`.
+- **Optional Opt-In Async `reflect` Extractor & Sleep-Time `consolidate` (`memory_vault/reflect.py`, `archive.py`, `cli.py`)**:
+  - Added zero-dependency stdlib `reflect.py` (disabled by default; activated only when `MEMORY_VAULT_REFLECT_PROVIDER=ollama|openai_compat` is set) with secret redaction, tombstone checks, confidence gating (`>= 0.75`), evidence enforcement (`evidence_policy="reject"`), and observation-pool routing for preferences.
+  - Added `consolidate_in_conn()` and `memory-vault-cli consolidate [--dry-run] [--threshold 0.72]` to merge near-duplicate same-scope/same-category memories losslessly via `superseded_by`/`valid_until` links (never degrading `protected` or `★5` rows) and sweep stale cold entries.
+- **Hotspot Slim-Down (`memory_vault/migrations.py`, `memory_vault/pitfall_extractor.py`, `memory_vault/search.py`)**:
+  - Extracted schema DDL, `v1..v6` migrations, and `_is_schema_ready_readonly()` from `db.py` into `migrations.py` with full backwards-compatible re-exports.
+  - Extracted pure pitfall extraction and bilingual coherence gating from `adapters/antigravity/hooks/bg_collect.py` into shared `pitfall_extractor.py` (used by both Antigravity and Claude Code collectors) with full backwards-compatible aliases.
+  - Moved `is_contextually_relevant()` into `memory_vault/search.py` for reuse across client hook adapters.
+
 ## [v1.5.0] — Dual-Path Hybrid Retriever, Schema v6 Fact Evolution, Hit Separation & Negation Gating
 - **True Dual-Path `Retriever` Protocol & Optional Semantic Engine (`memory_vault/search.py`, `memory_vault/semantic.py`)**:
   - Added `@runtime_checkable class Retriever(Protocol)` and `reciprocal_rank_fusion()` (RRF) so dense semantic recall runs **in parallel** with FTS5 and recovers zero-lexical-overlap queries even when FTS5 returns `[]` (replacing the limitation of post-retrieval-only `Reranker`).

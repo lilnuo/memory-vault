@@ -1,7 +1,7 @@
 """Memory Vault — Local-First MCP Agent Memory Engine (zero-dependency Python 3.9+ stdlib)."""
 from __future__ import annotations
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 from memory_vault.facets import assess_evidence, compute_text_similarity
 from memory_vault.search import BigramDecayReranker, Reranker, Retriever, reciprocal_rank_fusion

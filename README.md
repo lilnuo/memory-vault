@@ -1,4 +1,4 @@
-# Memory Vault — Local-First MCP Agent Memory Engine (`v1.5.0`)
+# Memory Vault — Local-First MCP Agent Memory Engine (`v1.6.0`)
 
 A **zero-dependency**, local-first persistent memory engine for AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any stdio **MCP client**). Built strictly on the Python 3.9+ standard library (`sqlite3` WAL + multi-column FTS5 + `RotatingFileHandler` + loopback HTTP Web UI) — installs in under 3 minutes with zero required third-party packages, zero vector-DB ops, and zero extra LLM calls. Opt in to dense semantic recall anytime via `pip install "memory-vault[semantic]"` (`sqlite-vec` / `fastembed`) or the stdlib Ollama client.
 
@@ -7,7 +7,7 @@ A **zero-dependency**, local-first persistent memory engine for AI coding agents
 ```mermaid
 flowchart TB
     subgraph Clients["MCP Clients & Adapters"]
-        CC["Claude Code / Cursor / Generic MCP"] -->|"stdio JSON-RPC\nmemory-vault-mcp"| MCP["MCP Server\n(10 tools · strict stdout purity)"]
+        CC["Claude Code / Cursor / Generic MCP"] -->|"stdio JSON-RPC\nmemory-vault-mcp"| MCP["MCP Server\n(10 tools · 5 resource URIs\nstrict stdout purity)"]
         AG["Antigravity Adapter\nadapters/antigravity/"] -.->|"SessionStart / PreInvocation\n/ detached Stop Hook"| STORE
         UI["Loopback Web UI\nmemory-vault-ui · 127.0.0.1\n(static HTML/CSS/JS, 0 build)"] --> STORE
         CLI["CLI\nmemory-vault-cli"] --> STORE
@@ -43,17 +43,21 @@ flowchart TB
 
 ### Modular Core Layout
 
-- `memory_vault/db.py` (`lib/db.py`): SQLite WAL initialization, `PRAGMA user_version` incremental migrations (`v4` multi-column FTS5), `BEGIN IMMEDIATE` write-lock context manager, `PRAGMA foreign_keys=ON`.
+- `memory_vault/db.py` (`lib/db.py`): SQLite connection helpers, multi-column FTS5 sync, transactional CRUD/evolution operations, and re-exports from `migrations.py`.
+- `memory_vault/migrations.py`: Schema DDL, `PRAGMA user_version=6` incremental migrations, and zero-write-lock `_is_schema_ready_readonly()`.
+- `memory_vault/pitfall_extractor.py`: Shared pure pitfall extraction, symptom anchoring, ephemeral script typo guard, and bilingual coherence gating (reused by Antigravity & Claude Code hooks).
 - `memory_vault/tokenizer.py` (`lib/tokenizer.py`): CJK unigram/bigram + English subtoken indexing, two-tier stopword gating, storage-layer secret guard (`title` + `content` + `evidence`), prompt-injection tag neutralization, Git-root/worktree scope normalization (`$HOME` hard stop).
-- `memory_vault/search.py` (`lib/search.py`): Multi-column FTS5 (`header_tokens`, `body_tokens`) reading pre-tokenized columns directly without per-hit regex re-tokenization, plus the pluggable `Reranker` Protocol (`BigramDecayReranker` default).
+- `memory_vault/search.py` (`lib/search.py`): Multi-column FTS5 (`header_tokens`, `body_tokens`), shared `is_contextually_relevant()` gating, pluggable `Reranker` Protocol, and dual-path `Retriever` RRF fusion.
 - `memory_vault/facets.py` (`lib/facets.py`): Temporary-qualifier filter, canonical developer facets, `pitfall`/`decision` evidence verification (`warn | stage | reject`), and weighted Dice/containment similarity scoring.
 - `memory_vault/logger.py` (`lib/logger.py`): Stdlib `RotatingFileHandler` structured JSONL logger (`~/.gemini/memory-vault/memory-vault.log`, 5 MB × 2), strictly isolated from `stdout`.
 - `memory_vault/observations.py`: SHA-256 tombstone guards and atomic two-stage observation pool state machine.
-- `memory_vault/archive.py`: Cold auto-archiving lifecycle (`★5` exempt), purge/restore, vault stats, and strictly anonymized runtime reports.
-- `memory_vault/mirror.py`: PID+UUID atomic Markdown mirror writes, export path whitelisting, and Markdown rendering.
+- `memory_vault/archive.py`: Cold auto-archiving lifecycle (`★5` exempt), sleep-time `consolidate_in_conn()` duplicate merging, purge/restore, vault stats, and strictly anonymized runtime reports.
+- `memory_vault/mirror.py`: `mirror.lock` hash-guarded bidirectional `MEMORIES.md` writes (`MEMORIES.vault.md` drift preview), `parse_markdown_entries()`, `sync_from_markdown_in_store()`, export path whitelisting, and Markdown rendering.
+- `memory_vault/reflect.py`: Optional opt-in stdlib async extractor (`MEMORY_VAULT_REFLECT_PROVIDER=ollama|openai_compat`, disabled by default with zero network/token cost).
 - `memory_vault/semantic.py`: Optional zero-import-cost dual-path `Retriever` (`OllamaEmbeddingProvider`, lazy `FastEmbedProvider`, `SqliteVecRetriever` with `sqlite-vec` acceleration + stdlib cosine fallback).
 - `memory_vault/store.py` (`lib/store.py`): Thin `MemoryStore` facade delegating to `db`, `tokenizer`, `search`, `observations`, `archive`, and `mirror`, with lock-upgrade-safe hit separation (`inject_count` / `use_count`), bi-temporal `supersedes_id` / `valid_until` chains, and downward multi-repo parent scope queries.
 - `memory_vault/sidecar.py` + `memory_vault/static/{index.html,style.css,app.js}`: Zero-build loopback Web UI with DNS-rebinding `Host` guard, timing-safe token auth, JSON CSRF guard, `reqSeq` out-of-order polling protection, and 400/500 error separation.
+- `adapters/claude-code/`: First-class Claude Code lifecycle hooks (`SessionStart`, `UserPromptSubmit`, `Stop` + JSONL collector) and setup snippet.
 - `adapters/antigravity/`: Decoupled Antigravity plugin adapter (Lifecycle Hooks, Sidecar manifest, plugin metadata).
 
 ---
@@ -69,10 +73,14 @@ pip install .
 # 1. Verify SQLite FTS5, WAL, and schema v4 health
 memory-vault-cli doctor
 
-# 2. Print MCP configuration snippet for your client
-memory-vault-cli client-config --client claude-code
+# 2. Print MCP configuration snippet for your client (add --with-hooks for Claude Code)
+memory-vault-cli client-config --client claude-code --with-hooks
 
-# 3. Launch loopback Web UI (optional)
+# 3. Sync manual MEMORIES.md edits back into SQLite or run sleep-time consolidation
+memory-vault-cli sync-md --dry-run
+memory-vault-cli consolidate --dry-run
+
+# 4. Launch loopback Web UI (optional)
 memory-vault-ui --port 8765
 ```
 
@@ -116,6 +124,29 @@ memory-vault-ui --port 8765
   }
 }
 ```
+
+#### Optional Async `reflect` Extractor (Default OFF)
+
+By default, Memory Vault makes zero network or LLM calls. To opt in to background turn reflection via a local Ollama server or an OpenAI-compatible endpoint:
+
+```bash
+export MEMORY_VAULT_REFLECT_PROVIDER=ollama        # or openai_compat
+export MEMORY_VAULT_REFLECT_MODEL=qwen2.5:7b
+export MEMORY_VAULT_REFLECT_URL=http://127.0.0.1:11434/api/chat
+export MEMORY_VAULT_REFLECT_API_KEY=""             # optional for openai_compat
+export MEMORY_VAULT_REFLECT_MIN_CONFIDENCE=0.75    # clamped 0.5..1.0
+```
+
+Reflected items pass secret redaction, tombstone checks, confidence gating, and `evidence_policy="reject"` (`pitfall`/`decision`); preferences always route into the two-stage observation pool (`promote_threshold=2`).
+
+#### MCP `resources`
+
+The MCP server exposes read-only resources alongside its 10 tools:
+- `memory://index` — compact Markdown index of active memories
+- `memory://mirror` — full `MEMORIES.md` snapshot
+- `memory://stats` — live vault statistics (JSON)
+- `memory://item/{id}` — single memory + evolution chain by numeric ID or semantic key
+- `memory://scope/{name}` — active memories for `global` or a project scope name/path
 
 #### Antigravity Adapter (MCP + `SessionStart` / `PreInvocation` / `Stop` Hooks + Sidecar Pane)
 

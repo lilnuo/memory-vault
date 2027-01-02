@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "memory-vault": {
+      "command": "memory-vault-mcp",
+      "args": []
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/memory-vault/adapters/claude-code/session_start.py"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/memory-vault/adapters/claude-code/user_prompt_submit.py"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/memory-vault/adapters/claude-code/stop_collector.py"
+          }
+        ]
+      }
+    ]
+  }
+}

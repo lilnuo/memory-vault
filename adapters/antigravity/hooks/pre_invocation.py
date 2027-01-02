@@ -25,38 +25,8 @@ if str(_HOOK_DIR) not in sys.path:
 
 from _state import extract_scopes, load_hook_state, save_hook_state  # noqa: E402
 from memory_vault.logger import log_event  # noqa: E402
+from memory_vault.search import is_contextually_relevant as _is_contextually_relevant  # noqa: E402
 from memory_vault.store import MemoryStore, format_memories_for_injection, format_startup_bundle  # noqa: E402
-
-
-def _is_contextually_relevant(item: dict) -> bool:
-    """Require concrete domain/topic alignment rather than generic words or cross-stack collisions."""
-    sources = item.get("retrieval_sources") or ["lexical"]
-    if "semantic" in sources and float(item.get("semantic_score", 0.0)) >= 0.72:
-        return True
-
-    specific = item.get("specific_matched_terms") or []
-    header_specific = item.get("header_specific_hits") or []
-    if not specific:
-        return False
-
-    indep = int(item.get("independent_specific_count", len(specific)))
-    if indep <= 0:
-        return False
-    # 2+ independent specific concepts (after merging overlapping CJK bigrams like 找不+不到).
-    if indep >= 2:
-        return True
-
-    # Single independent specific term: must hit title/tags/key AND pass cross-stack conflict guard.
-    only_term = specific[0]
-    is_latin_ident = only_term.isascii() and len(only_term) >= 3
-    if not (header_specific and (is_latin_ident or int(item.get("match_count", 0)) >= 2)):
-        return False
-
-    unmatched_q = item.get("unmatched_query_idents") or []
-    unmatched_h = item.get("unmatched_header_idents") or []
-    if len(unmatched_q) >= 2 and len(unmatched_h) >= 1:
-        return False
-    return True
 
 
 def main() -> None:

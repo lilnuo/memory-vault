@@ -13,6 +13,7 @@ from memory_vault.archive import (
     archive_in_conn,
     auto_archive_stale_in_conn,
     build_runtime_report,
+    consolidate_in_conn,
     purge_archived_in_conn,
     stats_in_conn,
     unarchive_in_conn,
@@ -31,55 +32,28 @@ from memory_vault.db import (
 )
 from memory_vault.facets import assess_evidence
 from memory_vault.logger import log_event
-from memory_vault.mirror import export_markdown as mirror_export_markdown
-from memory_vault.mirror import validate_export_path, write_file_atomic
+from memory_vault.mirror import (
+    export_markdown as mirror_export_markdown, mirror_content_sha256,
+    refresh_mirror_guarded, sync_from_markdown_in_store,
+    validate_export_path, write_file_atomic,
+)
 from memory_vault.observations import (
-    add_tombstone_in_conn,
-    dismiss_observation_in_conn,
-    is_tombstoned_in_conn,
-    list_observations_in_conn,
-    list_tombstones_in_conn,
-    obs_row_to_dict,
-    observe_in_conn,
-    promote_observation_in_conn,
-    remove_tombstone_in_conn,
+    add_tombstone_in_conn, dismiss_observation_in_conn, is_tombstoned_in_conn,
+    list_observations_in_conn, list_tombstones_in_conn, obs_row_to_dict,
+    observe_in_conn, promote_observation_in_conn, remove_tombstone_in_conn,
 )
 from memory_vault.search import (
-    DEFAULT_RERANKER,
-    BigramDecayReranker,
-    Reranker,
-    Retriever,
-    find_similar_in_conn,
-    hybrid_search_in_conn,
-    list_memories_in_conn,
-    search_in_conn,
-    select_startup_bundle,
+    DEFAULT_RERANKER, BigramDecayReranker, Reranker, Retriever,
+    find_similar_in_conn, hybrid_search_in_conn, list_memories_in_conn,
+    search_in_conn, select_startup_bundle,
 )
 from memory_vault.tokenizer import (  # noqa: F401 - re-exported for backward compatibility
-    CJK_RE,
-    GENERIC_CONTEXT_TERMS,
-    INJECT_TAG_RE,
-    SECRET_PATTERNS,
-    STOPWORDS,
-    SUBTOKEN_SPLIT_RE,
-    TOKEN_SPLIT_RE,
-    VALID_CATEGORIES,
-    _days_since,
-    _home_dir,
-    contains_secret,
-    content_hash,
-    extract_query_terms,
-    format_memories_for_injection,
-    format_startup_bundle,
-    get_db_path,
-    neutralize_for_injection,
-    normalize_scope,
-    normalize_tags,
-    quote_fts_term as _quote_fts_term,
-    resolve_effective_home,
-    resolve_git_root,
-    tokenize_for_index,
-    utc_now_iso,
+    CJK_RE, GENERIC_CONTEXT_TERMS, INJECT_TAG_RE, SECRET_PATTERNS, STOPWORDS,
+    SUBTOKEN_SPLIT_RE, TOKEN_SPLIT_RE, VALID_CATEGORIES, _days_since, _home_dir,
+    contains_secret, content_hash, extract_query_terms, format_memories_for_injection,
+    format_startup_bundle, get_db_path, neutralize_for_injection, normalize_scope,
+    normalize_tags, quote_fts_term as _quote_fts_term, resolve_effective_home,
+    resolve_git_root, tokenize_for_index, utc_now_iso,
 )
 
 
@@ -142,12 +116,18 @@ class MemoryStore:
     ) -> Path:
         return validate_export_path(output_path, db_path=self.db_path, scopes=scopes)
 
-    def _refresh_mirror_safe(self) -> None:
+    def _refresh_mirror_safe(self, *, force: bool = False) -> Dict[str, Any]:
         if not self.auto_mirror:
-            return
+            return {"status": "disabled"}
         try:
-            md, _ = self.export_markdown(output_path=None)
-            self._write_file_atomic(self.mirror_path, md)
+            return refresh_mirror_guarded(
+                db_path=self.db_path,
+                mirror_path=self.mirror_path,
+                render_fn=lambda: self.export_markdown(output_path=None)[0],
+                get_meta_fn=self.get_meta,
+                set_meta_fn=self.set_meta,
+                force=force,
+            )
         except Exception as exc:  # noqa: BLE001
             log_event(
                 "mirror_refresh_failed",
@@ -158,6 +138,7 @@ class MemoryStore:
                 error=str(exc),
                 mirror_path=str(self.mirror_path),
             )
+            return {"status": "error", "error": str(exc)}
 
     def _record_hits(self, ids: Sequence[int], *, hit_kind: str = "use") -> None:
         if not ids:
@@ -646,36 +627,57 @@ class MemoryStore:
         include_global: bool = True,
         output_path: Optional[Path] = None,
         enforce_path_whitelist: bool = True,
+        force_mirror: bool = False,
     ) -> Tuple[str, Optional[Path]]:
         items = self.list_memories(scopes=scopes, include_global=include_global, min_importance=1, limit=None)
         with self._connect() as conn:
             archived_total = conn.execute("SELECT COUNT(*) FROM memories WHERE archived_at IS NOT NULL").fetchone()[0]
-        return mirror_export_markdown(
-            items,
-            db_path=self.db_path,
-            archived_total=int(archived_total),
-            output_path=output_path,
-            scopes=scopes,
-            enforce_path_whitelist=enforce_path_whitelist,
+        if output_path is not None and not scopes and Path(output_path).expanduser().resolve() == self.mirror_path.resolve():
+            res = refresh_mirror_guarded(
+                db_path=self.db_path, mirror_path=self.mirror_path,
+                render_fn=lambda: mirror_export_markdown(items, db_path=self.db_path, archived_total=int(archived_total), output_path=None)[0],
+                get_meta_fn=self.get_meta, set_meta_fn=self.set_meta, force=force_mirror,
+            )
+            if res.get("status") == "updated" and self.mirror_path.is_file():
+                return self.mirror_path.read_text(encoding="utf-8"), self.mirror_path.resolve()
+            md = mirror_export_markdown(items, db_path=self.db_path, archived_total=int(archived_total), output_path=None)[0]
+            return md, None
+        md, saved = mirror_export_markdown(
+            items, db_path=self.db_path, archived_total=int(archived_total),
+            output_path=output_path, scopes=scopes, enforce_path_whitelist=enforce_path_whitelist,
         )
+        if saved is not None and not scopes and saved == self.mirror_path.resolve():
+            self.set_meta("last_mirror_sha256", mirror_content_sha256(md))
+            self.set_meta("mirror_dirty", "0")
+        return md, saved
+
+    def sync_from_markdown(self, *, md_path: Optional[Path] = None, dry_run: bool = False, force: bool = False) -> Dict[str, Any]:
+        return sync_from_markdown_in_store(self, md_path=md_path, dry_run=dry_run, force=force)
+
+    def consolidate(
+        self,
+        *,
+        dry_run: bool = True,
+        similarity_threshold: float = 0.72,
+        auto_days: int = 30,
+        low_importance_days: int = 60,
+        mid_importance_days: Optional[int] = 90,
+        now_dt: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        with self._connect(immediate=not dry_run) as conn:
+            res = consolidate_in_conn(
+                conn, similarity_threshold=similarity_threshold, auto_days=auto_days,
+                low_importance_days=low_importance_days, mid_importance_days=mid_importance_days,
+                dry_run=dry_run, now_dt=now_dt,
+            )
+        if not dry_run and (res["merged_count"] > 0 or res["stale_archive"]["archived_count"] > 0):
+            self._refresh_mirror_safe()
+        return res
 
 
 __all__ = [
-    "BigramDecayReranker",
-    "MemoryStore",
-    "Reranker",
-    "Retriever",
-    "VALID_CATEGORIES",
-    "contains_secret",
-    "content_hash",
-    "extract_query_terms",
-    "format_memories_for_injection",
-    "format_startup_bundle",
-    "get_db_path",
-    "neutralize_for_injection",
-    "normalize_scope",
-    "normalize_tags",
-    "resolve_git_root",
-    "tokenize_for_index",
-    "utc_now_iso",
+    "BigramDecayReranker", "MemoryStore", "Reranker", "Retriever", "VALID_CATEGORIES",
+    "contains_secret", "content_hash", "extract_query_terms", "format_memories_for_injection",
+    "format_startup_bundle", "get_db_path", "neutralize_for_injection", "normalize_scope",
+    "normalize_tags", "resolve_git_root", "tokenize_for_index", "utc_now_iso",
 ]

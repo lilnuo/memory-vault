@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from memory_vault.db import row_to_dict, sync_fts
+from memory_vault.facets import compute_text_similarity
 from memory_vault.tokenizer import _days_since, content_hash, format_startup_bundle, utc_now_iso
 
 
@@ -168,6 +169,134 @@ def purge_archived_in_conn(
         purged.append(row_to_dict(row))
 
     return {"purged_count": len(purged), "purged_ids": [p["id"] for p in purged], "forgotten": bool(forget)}
+
+
+def consolidate_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    similarity_threshold: float = 0.72,
+    auto_days: int = 30,
+    low_importance_days: int = 60,
+    mid_importance_days: Optional[int] = 90,
+    dry_run: bool = True,
+    now_dt: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Sleep-time consolidation: merge near-duplicate active memories (preserving protected/★5)
+    via lossless `superseded_by` links, then run stale cold archiving."""
+    ref_now = now_dt or datetime.now(timezone.utc)
+    now_iso = ref_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    active_rows = conn.execute(
+        "SELECT * FROM memories "
+        "WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL "
+        "ORDER BY id ASC"
+    ).fetchall()
+    groups: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+    for row in active_rows:
+        groups.setdefault((str(row["scope"]), str(row["category"])), []).append(row)
+
+    def _winner_key(r: sqlite3.Row) -> Tuple[Any, ...]:
+        r_prot = 1 if ("protected" in r.keys() and bool(r["protected"])) else 0
+        r_tags = [t for t in (r["tags"] or "").split(",") if t]
+        r_curated = 0 if "auto-captured" in r_tags else 1
+        r_use = int(r["use_count"] or 0) if "use_count" in r.keys() else 0
+        return (r_prot, int(r["importance"]), r_curated, r_use, int(r["hit_count"] or 0), len(r["content"] or ""), -int(r["id"]))
+
+    consumed: set = set()
+    merges: List[Dict[str, Any]] = []
+
+    for (_scope, _cat), rows in groups.items():
+        if len(rows) < 2:
+            continue
+        for i in range(len(rows)):
+            ra = rows[i]
+            aid = int(ra["id"])
+            if aid in consumed:
+                continue
+            for j in range(i + 1, len(rows)):
+                rb = rows[j]
+                bid = int(rb["id"])
+                if bid in consumed or aid in consumed:
+                    continue
+                sim = compute_text_similarity(ra["title"], ra["content"], rb["title"], rb["content"])
+                if sim < float(similarity_threshold):
+                    continue
+                a_prot = "protected" in ra.keys() and bool(ra["protected"])
+                b_prot = "protected" in rb.keys() and bool(rb["protected"])
+                if (a_prot and b_prot) or (int(ra["importance"]) >= 5 and int(rb["importance"]) >= 5):
+                    continue
+                winner, loser = (ra, rb) if _winner_key(ra) >= _winner_key(rb) else (rb, ra)
+                l_prot = "protected" in loser.keys() and bool(loser["protected"])
+                if l_prot or int(loser["importance"]) >= 5:
+                    continue
+
+                wid, lid = int(winner["id"]), int(loser["id"])
+                w_tags = [t for t in (winner["tags"] or "").split(",") if t]
+                l_tags = [t for t in (loser["tags"] or "").split(",") if t]
+                w_is_curated = "auto-captured" not in w_tags
+                merged_tags = list(w_tags)
+                for t in l_tags:
+                    if t == "auto-captured" and w_is_curated:
+                        continue
+                    if t not in merged_tags:
+                        merged_tags.append(t)
+                new_tags = ",".join(merged_tags)
+
+                w_ev = (winner["evidence"] or "").strip()
+                l_ev = (loser["evidence"] or "").strip()
+                if w_ev and l_ev and l_ev.lower() not in w_ev.lower():
+                    new_ev = f"{w_ev} | {l_ev}"[:500]
+                else:
+                    new_ev = w_ev or l_ev
+
+                merges.append(
+                    {
+                        "winner_id": wid,
+                        "winner_title": winner["title"],
+                        "loser_id": lid,
+                        "loser_title": loser["title"],
+                        "similarity": round(sim, 3),
+                        "scope": str(winner["scope"]),
+                        "category": str(winner["category"]),
+                    }
+                )
+                consumed.add(lid)
+
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE memories SET tags = ?, evidence = ?, updated_at = ? WHERE id = ?",
+                        (new_tags, new_ev, now_iso, wid),
+                    )
+                    sync_fts(
+                        conn,
+                        wid,
+                        winner["key"],
+                        winner["title"],
+                        winner["content"],
+                        new_tags,
+                        winner["category"],
+                        new_ev,
+                    )
+                    conn.execute(
+                        "UPDATE memories SET valid_until = COALESCE(valid_until, ?), superseded_by = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (now_iso, wid, now_iso, lid),
+                    )
+
+    stale_res = auto_archive_stale_in_conn(
+        conn,
+        auto_days=auto_days,
+        low_importance_days=low_importance_days,
+        mid_importance_days=mid_importance_days,
+        dry_run=dry_run,
+        now_dt=ref_now,
+    )
+    return {
+        "dry_run": bool(dry_run),
+        "merged_count": len(merges),
+        "merges": merges,
+        "stale_archive": stale_res,
+    }
 
 
 def stats_in_conn(

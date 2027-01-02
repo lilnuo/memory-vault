@@ -51,7 +51,7 @@ def _render_runtime_markdown(report: Dict[str, Any]) -> str:
     )
 
 
-def _client_config_snippet(client: str) -> Dict[str, Any]:
+def _client_config_snippet(client: str, *, with_hooks: bool = False) -> Dict[str, Any]:
     if client == "antigravity":
         return {
             "mcpServers": {
@@ -62,7 +62,7 @@ def _client_config_snippet(client: str) -> Dict[str, Any]:
             }
         }
     if client in ("claude-code", "cursor", "generic"):
-        return {
+        cfg: Dict[str, Any] = {
             "mcpServers": {
                 "memory-vault": {
                     "command": "memory-vault-mcp",
@@ -70,6 +70,41 @@ def _client_config_snippet(client: str) -> Dict[str, Any]:
                 }
             }
         }
+        if client == "claude-code" and with_hooks:
+            hooks_dir = "/path/to/memory-vault/adapters/claude-code"
+            cfg["hooks"] = {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"python3 {hooks_dir}/session_start.py",
+                            }
+                        ]
+                    }
+                ],
+                "UserPromptSubmit": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"python3 {hooks_dir}/user_prompt_submit.py",
+                            }
+                        ]
+                    }
+                ],
+                "Stop": [
+                    {
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": f"python3 {hooks_dir}/stop_collector.py",
+                            }
+                        ]
+                    }
+                ],
+            }
+        return cfg
     raise ValueError(f"Unsupported client: {client}")
 
 
@@ -101,6 +136,7 @@ def _run_doctor(store: MemoryStore) -> Dict[str, Any]:
         user_version >= 6
         and {"supersedes_id", "superseded_by", "valid_until", "inject_count", "use_count"}.issubset(set(cols))
     )
+    checks["mirror_dirty"] = store.get_meta("mirror_dirty", "0") == "1"
     checks["stats"] = store.stats()
     checks["ok"] = bool(checks["python_39_plus"] and checks["fts5_ready"] and checks["schema_v15_ready"])
     return checks
@@ -183,6 +219,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_export = sub.add_parser("export", help="Export active memories to Markdown.")
     p_export.add_argument("--scope", type=str, default=None)
     p_export.add_argument("--out", type=str, default=None)
+    p_export.add_argument("--force", action="store_true", help="Overwrite MEMORIES.md even if manually edited.")
+
+    p_sync_md = sub.add_parser("sync-md", help="Sync manual edits from MEMORIES.md back into SQLite.")
+    p_sync_md.add_argument("--file", type=str, default=None, help="Override Markdown file path.")
+    p_sync_md.add_argument("--dry-run", action="store_true", help="Preview changes without modifying DB.")
+    p_sync_md.add_argument("--force", action="store_true", help="Allow updating protected memories and force mirror refresh.")
+
+    p_cons = sub.add_parser("consolidate", help="Merge near-duplicate memories and archive stale cold entries.")
+    p_cons.add_argument("--dry-run", action="store_true", help="Preview merges and archives without mutating DB.")
+    p_cons.add_argument("--threshold", type=float, default=0.72, help="Similarity threshold for duplicate merges.")
+    p_cons.add_argument("--auto-days", type=int, default=30)
+    p_cons.add_argument("--low-days", type=int, default=60)
+    p_cons.add_argument("--mid-days", type=int, default=90)
 
     sub.add_parser("doctor", help="Run health and schema diagnostics on the local vault.")
 
@@ -192,6 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["antigravity", "claude-code", "cursor", "generic"],
         default="generic",
     )
+    p_cfg.add_argument("--with-hooks", action="store_true", help="Include Claude Code lifecycle hooks snippet.")
 
     return parser
 
@@ -201,7 +251,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "client-config":
-        _print_json(_client_config_snippet(args.client))
+        _print_json(_client_config_snippet(args.client, with_hooks=bool(args.with_hooks)))
         return 0
 
     store = MemoryStore(db_path=Path(args.db) if args.db else None)
@@ -313,12 +363,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         if args.command == "export":
             scopes = [args.scope] if args.scope else None
-            out_p = Path(args.out) if args.out else None
-            md, saved = store.export_markdown(scopes=scopes, output_path=out_p, enforce_path_whitelist=False)
+            out_p = Path(args.out) if args.out else (store.mirror_path if args.force else None)
+            md, saved = store.export_markdown(
+                scopes=scopes,
+                output_path=out_p,
+                enforce_path_whitelist=False,
+                force_mirror=bool(args.force),
+            )
             if saved:
                 sys.stdout.write(f"Exported to: {saved}\n")
             else:
                 sys.stdout.write(md)
+            return 0
+
+        if args.command == "sync-md":
+            res = store.sync_from_markdown(
+                md_path=Path(args.file) if args.file else None,
+                dry_run=bool(args.dry_run),
+                force=bool(args.force),
+            )
+            _print_json(res)
+            return 0
+
+        if args.command == "consolidate":
+            res = store.consolidate(
+                dry_run=bool(args.dry_run),
+                similarity_threshold=float(args.threshold),
+                auto_days=int(args.auto_days),
+                low_importance_days=int(args.low_days),
+                mid_importance_days=int(args.mid_days),
+            )
+            _print_json(res)
             return 0
     except Exception as exc:  # noqa: BLE001
         sys.stderr.write(f"Error: {exc}\n")
