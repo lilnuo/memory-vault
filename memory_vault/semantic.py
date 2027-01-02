@@ -192,6 +192,77 @@ class SqliteVecRetriever:
         except sqlite3.Error:
             pass
 
+    def _query_vec0_candidates(
+        self,
+        conn: sqlite3.Connection,
+        q_blob: bytes,
+        q_dim: int,
+        *,
+        where: str,
+        params: List[Any],
+        limit: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Attempt `sqlite-vec` KNN query when extension & single-model `memory_vec0` are ready."""
+        if not _try_load_sqlite_vec(conn):
+            return None
+        has_vec0 = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_vec0'"
+        ).fetchone()
+        if has_vec0 is None:
+            return None
+        # Ensure `memory_vec0` only contains vectors for this model and dimension.
+        other = conn.execute(
+            "SELECT 1 FROM memory_embeddings WHERE model != ? OR dim != ? LIMIT 1",
+            (str(self.model_label), q_dim),
+        ).fetchone()
+        if other is not None:
+            return None
+        k_val = max(int(limit) * 4, 32)
+        try:
+            knn_rows = conn.execute(
+                "SELECT memory_id, distance FROM memory_vec0 WHERE embedding MATCH ? AND k = ?",
+                (q_blob, k_val),
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        if not knn_rows:
+            return []
+        dist_map = {int(r[0]): float(r[1]) for r in knn_rows}
+        id_ph = ",".join("?" for _ in dist_map)
+        rows = conn.execute(
+            f"""
+            SELECT m.*
+            FROM memory_embeddings e
+            JOIN memories m ON m.id = e.memory_id
+            WHERE {where} AND m.id IN ({id_ph})
+            """,
+            [*params, *dist_map.keys()],
+        ).fetchall()
+        if len(rows) < limit and len(knn_rows) >= k_val:
+            # Post-filter trimmed too aggressively; fall back to exact full scan.
+            return None
+        scored: List[Dict[str, Any]] = []
+        for row in rows:
+            dist = dist_map[int(row["id"])]
+            sim = max(-1.0, min(1.0, 1.0 - (dist * dist) / 2.0))
+            if sim < self.min_score:
+                continue
+            item = row_to_dict(row)
+            item["semantic_score"] = round(float(sim), 4)
+            item["rank_score"] = float(sim)
+            item["matched_terms"] = []
+            item["specific_matched_terms"] = []
+            item["header_specific_hits"] = []
+            item["match_count"] = 0
+            item["specific_match_count"] = 0
+            item["independent_specific_count"] = 0
+            item["unmatched_query_idents"] = []
+            item["unmatched_header_idents"] = []
+            item["retrieval_sources"] = ["semantic"]
+            scored.append(item)
+        scored.sort(key=lambda r: (r["semantic_score"], r["importance"], r["updated_at"]), reverse=True)
+        return scored[: max(1, min(50, int(limit)))]
+
     def _sync_vec0_delete(self, conn: sqlite3.Connection, memory_id: int) -> None:
         if not _try_load_sqlite_vec(conn):
             return
@@ -298,9 +369,10 @@ class SqliteVecRetriever:
 
         q_vec = _l2_normalize(self.provider.embed([clean_q])[0])
         q_dim = len(q_vec)
+        q_blob = array.array("f", q_vec).tobytes()
 
-        clauses: List[str] = ["e.dim = ?"]
-        params: List[Any] = [q_dim]
+        clauses: List[str] = ["e.model = ?", "e.dim = ?"]
+        params: List[Any] = [str(self.model_label), q_dim]
 
         if not include_archived:
             clauses.append("m.archived_at IS NULL")
@@ -330,6 +402,17 @@ class SqliteVecRetriever:
             params.extend(excl)
 
         where = " AND ".join(clauses)
+        vec0_hits = self._query_vec0_candidates(
+            conn,
+            q_blob,
+            q_dim,
+            where=where,
+            params=params,
+            limit=limit,
+        )
+        if vec0_hits is not None:
+            return vec0_hits
+
         rows = conn.execute(
             f"""
             SELECT m.*, e.vec AS emb_vec

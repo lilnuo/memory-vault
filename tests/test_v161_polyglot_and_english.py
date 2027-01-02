@@ -220,6 +220,40 @@ class TestPolyglotAndEnglishHardening(unittest.TestCase):
         self.assertIsNone(classify_implicit_observation("Why does pnpm fail on Windows?"))
         self.assertIsNone(extract_explicit_remember("Always use pnpm?"))
 
+    def test_semantic_retriever_model_isolation(self) -> None:
+        from memory_vault.semantic import SqliteVecRetriever
+
+        class _FakeProvider:
+            def __init__(self, label: str, vec_map: Dict[str, List[float]]) -> None:
+                self.model_name = label
+                self.dimension = 4
+                self._vec_map = vec_map
+
+            def embed(self, texts: Any) -> List[List[float]]:
+                return [self._vec_map.get(str(t), [1.0, 0.0, 0.0, 0.0]) for t in texts]
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "sem_iso.db"
+            prov_a = _FakeProvider("model-a", {"q": [1.0, 0.0, 0.0, 0.0]})
+            prov_b = _FakeProvider("model-b", {"q": [1.0, 0.0, 0.0, 0.0]})
+            ret_a = SqliteVecRetriever(prov_a, model_label="model-a", min_score=0.2)
+            ret_b = SqliteVecRetriever(prov_b, model_label="model-b", min_score=0.2)
+
+            store_a = MemoryStore(db_path=db, auto_mirror=False, retriever=ret_a)
+            store_a.save(
+                category="context",
+                key="ctx.model.a",
+                title="Stored under model A",
+                content="Should never leak to model B vector queries.",
+                importance=3,
+            )
+            with store_a._connect() as conn:
+                hits_a = ret_a.retrieve(conn, "q", limit=5)
+                hits_b = ret_b.retrieve(conn, "q", limit=5)
+
+            self.assertEqual([h["key"] for h in hits_a], ["ctx.model.a"])
+            self.assertEqual(hits_b, [])
+
 
 if __name__ == "__main__":
     unittest.main()

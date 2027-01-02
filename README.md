@@ -202,6 +202,21 @@ Full reproducible methodology and raw JSON: **[benchmarks/STRESS_AND_EVAL.md](./
 
 ---
 
+## External Public Benchmarks & Optional Semantic Hybrid Ablation
+
+Full reproducible harness & breakdowns: **[benchmarks/EXTERNAL_EVAL.md](./benchmarks/EXTERNAL_EVAL.md)** (`benchmarks/eval_external.py`).
+
+| Public Benchmark | Zero-Dep FTS5 Core | Optional `bge-small` Hybrid RRF | Optional `bge-small` Semantic Only |
+| :--- | :---: | :---: | :---: |
+| **LongMemEval-S** (`470` answerable, all 6 types) | **R@1 88.1% · R@5 96.8% · R@10 98.5%** (MRR `0.919`) | — | — |
+| └ `single-session-preference` (`30` hardest) | R@1 50.0% · R@5 80.0% · R@10 93.3% | R@1 56.7% · R@5 **86.7%** · R@10 **96.7%** | R@1 **73.3%** · R@5 **86.7%** · MRR **0.801** |
+| **LoCoMo** (`1,536` ans QA, observations) | R@1 37.6% · R@5 55.4% · `cat1` R@5 48.9% | R@1 43.3% · R@5 63.2% · `cat1` R@5 61.7% | R@1 **46.0%** · R@5 **66.5%** · `cat1` R@5 **69.1%** |
+| **200-Query Bilingual Blind Set** (`abstract_zero_overlap`) | R@5 87.5% · MRR 0.735 · **FPR 0.0%** | **R@5 90.0% · MRR 0.798 · FPR 0.0%** | R@5 85.0% · MRR 0.704 · **FPR 0.0%** |
+
+- Cross-OS & polyglot stress suite: **14/14** pitfalls (Windows PowerShell/CRLF, Rust `E0382`/`E0433`, Go `DATA RACE`/`import cycle`, Java `UnsupportedClassVersionError`/`NPE`, TS `TS2307`, Node `ENOSPC`, Docker `exec format error`, Postgres `FATAL:`), **9/9** English facets, and safe Windows drive/UNC `normalize_scope()`.
+
+---
+
 ## Development, Testing & CI
 
 ```bash
