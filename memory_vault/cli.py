@@ -87,16 +87,22 @@ def _run_doctor(store: MemoryStore) -> Dict[str, Any]:
     with store._connect() as conn:
         cols = sorted(r["name"] for r in conn.execute("PRAGMA table_info(memories)").fetchall())
         journal = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        user_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         fts_ok = True
         try:
             conn.execute("SELECT COUNT(*) FROM memories_fts").fetchone()
         except sqlite3.DatabaseError:
             fts_ok = False
     checks["journal_mode"] = str(journal)
+    checks["schema_version"] = user_version
     checks["fts5_ready"] = fts_ok
     checks["schema_v14_ready"] = ("evidence" in cols and "archived_at" in cols)
+    checks["schema_v15_ready"] = (
+        user_version >= 6
+        and {"supersedes_id", "superseded_by", "valid_until", "inject_count", "use_count"}.issubset(set(cols))
+    )
     checks["stats"] = store.stats()
-    checks["ok"] = bool(checks["python_39_plus"] and checks["fts5_ready"] and checks["schema_v14_ready"])
+    checks["ok"] = bool(checks["python_39_plus"] and checks["fts5_ready"] and checks["schema_v15_ready"])
     return checks
 
 
@@ -127,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--only-auto", action="store_true")
     p_list.add_argument("--only-archived", action="store_true")
     p_list.add_argument("--include-archived", action="store_true")
+    p_list.add_argument("--include-superseded", action="store_true")
     p_list.add_argument("--min-importance", type=int, default=1)
     p_list.add_argument("--limit", type=int, default=30)
 
@@ -135,6 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_search.add_argument("--category", choices=list(VALID_CATEGORIES), default=None)
     p_search.add_argument("--scope", type=str, default=None)
     p_search.add_argument("--include-archived", action="store_true")
+    p_search.add_argument("--include-superseded", action="store_true")
     p_search.add_argument("--limit", type=int, default=8)
 
     p_save = sub.add_parser("save", help="Save or update a memory.")
@@ -148,6 +156,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("--evidence", default=None)
     p_save.add_argument("--evidence-policy", choices=["warn", "stage", "reject"], default="warn")
     p_save.add_argument("--on-similar", choices=["ignore", "merge", "conflict"], default="ignore")
+    p_save.add_argument("--supersedes-id", type=int, default=None)
+    p_save.add_argument("--supersedes-key", default=None)
+    p_save.add_argument("--valid-until", default=None)
+
+    p_hist = sub.add_parser("history", help="Show bi-temporal evolution chain for a memory ID or key.")
+    p_hist.add_argument("target", help="Numeric memory ID or semantic key.")
 
     p_arch = sub.add_parser("archive", help="Archive an active memory by ID or key (★5 exempt).")
     p_arch.add_argument("target", help="Numeric memory ID or semantic key.")
@@ -218,6 +232,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 only_auto=args.only_auto,
                 only_archived=args.only_archived,
                 include_archived=args.include_archived,
+                include_superseded=args.include_superseded,
                 limit=args.limit,
             )
             _print_json({"count": len(rows), "memories": rows})
@@ -230,6 +245,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 category=args.category,
                 scopes=scopes,
                 include_archived=args.include_archived,
+                include_superseded=args.include_superseded,
                 limit=args.limit,
                 record_hits=False,
             )
@@ -248,8 +264,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 evidence=args.evidence,
                 evidence_policy=args.evidence_policy,
                 on_similar=args.on_similar,
+                supersedes_id=args.supersedes_id,
+                supersedes_key=args.supersedes_key,
+                valid_until=args.valid_until,
             )
             _print_json({"action": action, "memory": rec})
+            return 0
+
+        if args.command == "history":
+            chain = store.get_evolution_chain(**_parse_id_or_key(args.target))
+            _print_json({"count": len(chain), "chain": chain})
             return 0
 
         if args.command == "archive":

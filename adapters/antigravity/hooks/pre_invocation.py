@@ -29,21 +29,34 @@ from memory_vault.store import MemoryStore, format_memories_for_injection, forma
 
 
 def _is_contextually_relevant(item: dict) -> bool:
-    """Require concrete domain/topic alignment rather than generic high-frequency words."""
+    """Require concrete domain/topic alignment rather than generic words or cross-stack collisions."""
+    sources = item.get("retrieval_sources") or ["lexical"]
+    if "semantic" in sources and float(item.get("semantic_score", 0.0)) >= 0.72:
+        return True
+
     specific = item.get("specific_matched_terms") or []
     header_specific = item.get("header_specific_hits") or []
     if not specific:
         return False
-    # 2+ distinct specific context terms (e.g. '端口' + '冲突', 'vite' + 'websocket')
-    if len(specific) >= 2:
+
+    indep = int(item.get("independent_specific_count", len(specific)))
+    if indep <= 0:
+        return False
+    # 2+ independent specific concepts (after merging overlapping CJK bigrams like 找不+不到).
+    if indep >= 2:
         return True
-    # Single specific term: must hit the title/tags/key AND be a concrete Latin/code identifier (>=3 chars)
-    # or backed by at least one additional supporting term.
+
+    # Single independent specific term: must hit title/tags/key AND pass cross-stack conflict guard.
     only_term = specific[0]
     is_latin_ident = only_term.isascii() and len(only_term) >= 3
-    if header_specific and (is_latin_ident or int(item.get("match_count", 0)) >= 2):
-        return True
-    return False
+    if not (header_specific and (is_latin_ident or int(item.get("match_count", 0)) >= 2)):
+        return False
+
+    unmatched_q = item.get("unmatched_query_idents") or []
+    unmatched_h = item.get("unmatched_header_idents") or []
+    if len(unmatched_q) >= 2 and len(unmatched_h) >= 1:
+        return False
+    return True
 
 
 def main() -> None:
@@ -111,8 +124,8 @@ def main() -> None:
                 total_chars += entry_len
 
             if selected:
-                # Only increment hit_count for memories actually injected into context.
-                store.get_many(ids=[int(m["id"]) for m in selected], record_hits=True)
+                # Only increment hit_count (passive inject_count) for memories actually injected into context.
+                store.get_many(ids=[int(m["id"]) for m in selected], record_hits=True, hit_kind="inject")
                 already_injected.update(int(m["id"]) for m in selected)
                 sections.append(
                     format_memories_for_injection(

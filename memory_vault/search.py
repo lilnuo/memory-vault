@@ -13,11 +13,93 @@ from memory_vault.tokenizer import (
     GENERIC_CONTEXT_TERMS,
     VALID_CATEGORIES,
     _days_since,
+    count_independent_terms,
+    extract_negated_terms,
     extract_query_terms,
     normalize_scope,
     quote_fts_term,
     resolve_effective_home,
 )
+
+_HEADER_KEY_PREFIX_NOISE = {"ho", "pitfall", "pref", "decision", "context", "auto", "scale", "adr", "doc"}
+
+
+@runtime_checkable
+class Retriever(Protocol):
+    """Dual-path semantic retriever protocol fused alongside FTS5 via Reciprocal Rank Fusion (RRF).
+
+    Unlike post-retrieval `Reranker`, a `Retriever` can recall memories with zero literal token
+    overlap even when FTS5 returns an empty candidate list.
+    """
+
+    def retrieve(
+        self,
+        conn: sqlite3.Connection,
+        query: str,
+        *,
+        category: Optional[str] = None,
+        scopes: Optional[Sequence[str]] = None,
+        include_global: bool = True,
+        include_child_scopes: bool = False,
+        exclude_ids: Optional[Iterable[int]] = None,
+        include_archived: bool = False,
+        include_superseded: bool = False,
+        limit: int = 12,
+    ) -> List[Dict[str, Any]]:
+        ...
+
+
+def reciprocal_rank_fusion(
+    lexical_candidates: Sequence[Dict[str, Any]],
+    semantic_candidates: Sequence[Dict[str, Any]],
+    *,
+    rrf_k: int = 60,
+    lexical_weight: float = 1.0,
+    semantic_weight: float = 1.0,
+) -> List[Dict[str, Any]]:
+    """Fuse lexical (FTS5) and semantic candidate lists via Reciprocal Rank Fusion (RRF)."""
+    merged: Dict[int, Dict[str, Any]] = {}
+    scores: Dict[int, float] = {}
+    sources: Dict[int, List[str]] = {}
+    k = max(1, int(rrf_k))
+
+    for rank, item in enumerate(lexical_candidates, start=1):
+        mid = int(item["id"])
+        rec = dict(item)
+        merged[mid] = rec
+        scores[mid] = scores.get(mid, 0.0) + lexical_weight / (k + rank)
+        sources.setdefault(mid, [])
+        if "lexical" not in sources[mid]:
+            sources[mid].append("lexical")
+
+    for rank, item in enumerate(semantic_candidates, start=1):
+        mid = int(item["id"])
+        if mid not in merged:
+            merged[mid] = dict(item)
+        else:
+            merged[mid]["semantic_score"] = item.get("semantic_score", 0.0)
+        scores[mid] = scores.get(mid, 0.0) + semantic_weight / (k + rank)
+        sources.setdefault(mid, [])
+        if "semantic" not in sources[mid]:
+            sources[mid].append("semantic")
+
+    fused: List[Dict[str, Any]] = []
+    for mid, rec in merged.items():
+        rec["rrf_score"] = round(scores[mid], 6)
+        rec["retrieval_sources"] = sources[mid]
+        rec["rank_score"] = round(scores[mid] + int(rec.get("importance", 3)) * 1e-4, 6)
+        fused.append(rec)
+
+    fused.sort(
+        key=lambda r: (
+            r["rrf_score"],
+            float(r.get("semantic_score", 0.0)),
+            int(r.get("importance", 3)),
+            str(r.get("updated_at", "")),
+        ),
+        reverse=True,
+    )
+    return fused
 
 
 @runtime_checkable
@@ -147,15 +229,24 @@ def search_in_conn(
     drop_stopwords: bool = False,
     exclude_ids: Optional[Iterable[int]] = None,
     include_archived: bool = False,
+    include_superseded: bool = False,
     record_hits: bool = True,
     reranker: Optional[Reranker] = None,
 ) -> List[Dict[str, Any]]:
     """Query multi-column FTS5 (`header_tokens` weight 2.0, `body_tokens` weight 1.0)
     and read pre-tokenized columns directly without re-running `tokenize_for_index()` per hit.
     """
-    terms = extract_query_terms(query, drop_stopwords=drop_stopwords)
-    if not terms:
+    raw_terms = extract_query_terms(query, drop_stopwords=drop_stopwords)
+    if not raw_terms:
         return []
+
+    terms = raw_terms
+    if drop_stopwords:
+        negated = extract_negated_terms(query)
+        if negated:
+            filtered = [t for t in raw_terms if t not in negated]
+            if filtered:
+                terms = filtered
 
     fts_query = " OR ".join(quote_fts_term(t) for t in terms)
     clauses: List[str] = ["memories_fts MATCH ?"]
@@ -163,6 +254,9 @@ def search_in_conn(
 
     if not include_archived:
         clauses.append("m.archived_at IS NULL")
+    if not include_superseded:
+        clauses.append("m.superseded_by IS NULL")
+        clauses.append("m.valid_until IS NULL")
 
     if category:
         cat = category.strip().lower()
@@ -218,11 +312,31 @@ def search_in_conn(
         matched_terms = sorted(term_set.intersection(doc_tokens))
         specific_terms = [t for t in matched_terms if t not in GENERIC_CONTEXT_TERMS]
         header_specific_hits = [t for t in specific_terms if t in header_tokens]
+        unmatched_query_idents = sorted(
+            t for t in term_set
+            if t.isascii() and len(t) >= 3 and not t.isdigit() and t not in GENERIC_CONTEXT_TERMS and t not in doc_tokens
+        )
+        unmatched_header_idents = sorted(
+            t for t in header_tokens
+            if (
+                t.isascii()
+                and len(t) >= 3
+                and not t.isdigit()
+                and "." not in t
+                and t not in GENERIC_CONTEXT_TERMS
+                and t not in _HEADER_KEY_PREFIX_NOISE
+                and t not in term_set
+            )
+        )
         item["matched_terms"] = matched_terms
         item["specific_matched_terms"] = specific_terms
         item["header_specific_hits"] = header_specific_hits
         item["match_count"] = len(matched_terms)
         item["specific_match_count"] = len(specific_terms)
+        item["independent_specific_count"] = count_independent_terms(specific_terms, query)
+        item["unmatched_query_idents"] = unmatched_query_idents
+        item["unmatched_header_idents"] = unmatched_header_idents
+        item["retrieval_sources"] = ["lexical"]
         item["bm25"] = float(row["bm25_score"])
         candidates.append(item)
 
@@ -247,6 +361,55 @@ def search_in_conn(
             [now, *ids],
         )
     return top
+
+
+def hybrid_search_in_conn(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    retriever: Retriever,
+    category: Optional[str] = None,
+    scopes: Optional[Sequence[str]] = None,
+    include_global: bool = True,
+    include_child_scopes: bool = False,
+    limit: int = 8,
+    drop_stopwords: bool = False,
+    exclude_ids: Optional[Iterable[int]] = None,
+    include_archived: bool = False,
+    include_superseded: bool = False,
+    reranker: Optional[Reranker] = None,
+) -> List[Dict[str, Any]]:
+    """Run true dual-path retrieval (FTS5 lexical + pluggable semantic `Retriever`) fused via RRF."""
+    pool_limit = max(int(limit) * 2, 12)
+    lexical = search_in_conn(
+        conn,
+        query,
+        category=category,
+        scopes=scopes,
+        include_global=include_global,
+        include_child_scopes=include_child_scopes,
+        limit=pool_limit,
+        drop_stopwords=drop_stopwords,
+        exclude_ids=exclude_ids,
+        include_archived=include_archived,
+        include_superseded=include_superseded,
+        record_hits=False,
+        reranker=reranker,
+    )
+    semantic = retriever.retrieve(
+        conn,
+        query,
+        category=category,
+        scopes=scopes,
+        include_global=include_global,
+        include_child_scopes=include_child_scopes,
+        exclude_ids=exclude_ids,
+        include_archived=include_archived,
+        include_superseded=include_superseded,
+        limit=pool_limit,
+    )
+    fused = reciprocal_rank_fusion(lexical, semantic)
+    return fused[: max(1, min(50, int(limit)))]
 
 
 def find_similar_in_conn(
@@ -304,6 +467,7 @@ def list_memories_in_conn(
     only_auto: bool = False,
     include_archived: bool = False,
     only_archived: bool = False,
+    include_superseded: bool = False,
     limit: Optional[int] = 30,
 ) -> List[Dict[str, Any]]:
     clauses: List[str] = ["m.importance >= ?"]
@@ -313,6 +477,10 @@ def list_memories_in_conn(
         clauses.append("m.archived_at IS NOT NULL")
     elif not include_archived:
         clauses.append("m.archived_at IS NULL")
+
+    if not only_archived and not include_superseded:
+        clauses.append("m.superseded_by IS NULL")
+        clauses.append("m.valid_until IS NULL")
 
     if category:
         cat = category.strip().lower()

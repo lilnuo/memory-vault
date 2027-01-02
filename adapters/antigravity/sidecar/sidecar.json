@@ -4,7 +4,7 @@
     "server.py"
   ],
   "env": {
-    "MEMORY_VAULT_VERSION": "1.4.1"
+    "MEMORY_VAULT_VERSION": "1.5.0"
   },
   "restart_policy": "always",
   "display_name": "Memory Vault",

@@ -2,6 +2,18 @@
 
 All notable changes to **Memory Vault** are documented here, along with quantitative trade-offs tracked in [benchmarks/RESULTS.md](./benchmarks/RESULTS.md).
 
+## [v1.5.0] — Dual-Path Hybrid Retriever, Schema v6 Fact Evolution, Hit Separation & Negation Gating
+- **True Dual-Path `Retriever` Protocol & Optional Semantic Engine (`memory_vault/search.py`, `memory_vault/semantic.py`)**:
+  - Added `@runtime_checkable class Retriever(Protocol)` and `reciprocal_rank_fusion()` (RRF) so dense semantic recall runs **in parallel** with FTS5 and recovers zero-lexical-overlap queries even when FTS5 returns `[]` (replacing the limitation of post-retrieval-only `Reranker`).
+  - Added zero-import-cost `memory_vault/semantic.py` (`EmbeddingProvider`, stdlib `OllamaEmbeddingProvider`, lazy `FastEmbedProvider`, and `SqliteVecRetriever` with automatic `sqlite-vec`/`vec0` acceleration + pure-Python cosine fallback over L2-normalized `array('f')` BLOBs), plus optional extra `pip install "memory-vault[semantic]"`. Core `dependencies = []` remains unchanged.
+- **Schema `v6`: Bi-Temporal Fact Evolution & Hit Separation (`memory_vault/db.py`, `memory_vault/archive.py`, `store.py`, `mcp_server.py`, `cli.py`)**:
+  - Auto-migrated `supersedes_id`, `superseded_by`, `valid_until`, `inject_count`, and `use_count` (`PRAGMA user_version = 6`), with instant `v5 -> v6` migration (no unnecessary FTS rebuild) and read-only startup fast-path column checks.
+  - Added `supersedes_id` / `supersedes_key` / `valid_until` on `save()` (honoring PR #1 write-protection on superseded targets), chronological `get_evolution_chain()`, default exclusion of superseded/expired entries from active recall/lists/startup/`MEMORIES.md`, MCP `memory_get(include_history=true)` + `include_superseded`, and CLI `history <id_or_key>` / `doctor` `schema_v15_ready`.
+  - Separated passive `PreInvocation` injections (`inject_count`) from explicit tool reads (`use_count`) so passive-only false injections no longer permanently exempt stale low-star entries from cold auto-archiving.
+- **Negation/Contrast Filtering, CJK Bigram Dedup, Cross-Stack Guard & Observation Hygiene (`tokenizer.py`, `search.py`, `pre_invocation.py`, `facets.py`)**:
+  - Added bilingual `extract_negated_terms()` (stripping excluded anchors such as `Nginx 以外`, `不是 MySQL`, `without Docker`), `count_independent_terms()` (merging overlapping CJK bigrams like `找不`+`不到` and `不生`+`生效`), broader symptom `GENERIC_CONTEXT_TERMS`, and a cross-stack entity conflict guard in `pre_invocation.py`.
+  - Tightened `pref.style.concise` and `IMPLICIT_PREF_RE` in `facets.py` to stop mis-capturing complaints/phrases like `"答案过于简洁了"`, `"读完以后"`, and `"要不要再测"`.
+
 ## [v1.4.1] — Pitfall Coherence, Zero-Write-Lock Startup, Multi-Repo Scope & Store Modularization
 - **Auto-Pitfall Coherence & Transcript Binding (`adapters/antigravity/hooks/bg_collect.py`, `BF-05`)**:
   - Replaced FIFO `pending_cmds` tracking with per-`PLANNER_RESPONSE` batch 1:1 pairing so `RUNNING` background tasks and `INVALID` tool steps no longer shift subsequent `run_command` bindings; improved truncated JSON tool-arg decoding.

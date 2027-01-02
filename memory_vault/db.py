@@ -19,7 +19,7 @@ from memory_vault.tokenizer import (
     utc_now_iso,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def sync_fts(
@@ -93,6 +93,11 @@ def row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "source_doc": (row["source_doc"] or "") if "source_doc" in keys else "",
         "revision": (row["revision"] or "") if "revision" in keys else "",
         "idempotency_key": (row["idempotency_key"] or "") if "idempotency_key" in keys else "",
+        "supersedes_id": row["supersedes_id"] if "supersedes_id" in keys else None,
+        "superseded_by": row["superseded_by"] if "superseded_by" in keys else None,
+        "valid_until": row["valid_until"] if "valid_until" in keys else None,
+        "inject_count": int(row["inject_count"] or 0) if "inject_count" in keys else 0,
+        "use_count": int(row["use_count"] or 0) if "use_count" in keys else 0,
     }
 
 
@@ -158,7 +163,12 @@ def _create_base_tables(conn: sqlite3.Connection) -> None:
             protected INTEGER NOT NULL DEFAULT 0,
             source_doc TEXT NOT NULL DEFAULT '',
             revision TEXT NOT NULL DEFAULT '',
-            idempotency_key TEXT
+            idempotency_key TEXT,
+            supersedes_id INTEGER,
+            superseded_by INTEGER,
+            valid_until TEXT,
+            inject_count INTEGER NOT NULL DEFAULT 0,
+            use_count INTEGER NOT NULL DEFAULT 0
         )
         """
     )
@@ -242,7 +252,19 @@ def _is_schema_ready_readonly(db_path: Path) -> bool:
         mem_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()
         }
-        required_cols = {"evidence", "archived_at", "protected", "source_doc", "revision", "idempotency_key"}
+        required_cols = {
+            "evidence",
+            "archived_at",
+            "protected",
+            "source_doc",
+            "revision",
+            "idempotency_key",
+            "supersedes_id",
+            "superseded_by",
+            "valid_until",
+            "inject_count",
+            "use_count",
+        }
         if not required_cols.issubset(mem_cols):
             return False
         fts_cols = {
@@ -314,6 +336,16 @@ def init_schema(db_path: Path) -> None:
                     conn.execute("ALTER TABLE memories ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
                 if "idempotency_key" not in existing_cols:
                     conn.execute("ALTER TABLE memories ADD COLUMN idempotency_key TEXT")
+                # v6 migrations: bi-temporal fact evolution + passive-vs-active hit separation
+                for col_name, col_ddl in (
+                    ("supersedes_id", "INTEGER"),
+                    ("superseded_by", "INTEGER"),
+                    ("valid_until", "TEXT"),
+                    ("inject_count", "INTEGER NOT NULL DEFAULT 0"),
+                    ("use_count", "INTEGER NOT NULL DEFAULT 0"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_ddl}")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_memories_archived "
                     "ON memories(archived_at, importance DESC, updated_at DESC)"
@@ -327,6 +359,14 @@ def init_schema(db_path: Path) -> None:
                     "ON memories(idempotency_key) "
                     "WHERE idempotency_key IS NOT NULL AND idempotency_key != ''"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_memories_valid_until "
+                    "ON memories(valid_until, archived_at, importance DESC)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_memories_supersedes "
+                    "ON memories(supersedes_id)"
+                )
 
                 # v1.3.1 idempotent hygiene: migrate stray $HOME-scoped entries to 'global'.
                 home = resolve_effective_home()
@@ -338,7 +378,7 @@ def init_schema(db_path: Path) -> None:
                 fts_cols = {
                     row["name"] for row in conn.execute("PRAGMA table_info(memories_fts)").fetchall()
                 }
-                needs_fts_upgrade = user_version < SCHEMA_VERSION or "header_tokens" not in fts_cols
+                needs_fts_upgrade = user_version < 4 or "header_tokens" not in fts_cols
                 if needs_fts_upgrade:
                     rebuilt = rebuild_fts(conn)
                     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
@@ -351,6 +391,16 @@ def init_schema(db_path: Path) -> None:
                             to_version=SCHEMA_VERSION,
                             rebuilt_fts_rows=rebuilt,
                         )
+                elif user_version < SCHEMA_VERSION:
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+                    log_event(
+                        "schema_migrated",
+                        component="db",
+                        db_path=db_path,
+                        from_version=user_version,
+                        to_version=SCHEMA_VERSION,
+                        rebuilt_fts_rows=0,
+                    )
                 else:
                     # Resilience: auto-rebuild if memories exist while FTS table is empty.
                     mem_count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
@@ -411,6 +461,9 @@ def save_in_conn(
     revision: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     allow_protected_update: bool = False,
+    supersedes_id: Optional[int] = None,
+    supersedes_key: Optional[str] = None,
+    valid_until: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """Persist, update, conflict-check, or similarity-merge one memory row inside a transaction."""
     cat = (category or "").strip().lower()
@@ -431,6 +484,7 @@ def save_in_conn(
     clean_source = (source_doc or "").strip() if source_doc is not None else None
     clean_rev = (revision or "").strip() if revision is not None else None
     clean_idem = (idempotency_key or "").strip() or None
+    clean_valid_until = (valid_until or "").strip() or None
     now = utc_now_iso()
 
     if clean_idem:
@@ -440,6 +494,40 @@ def save_in_conn(
         ).fetchone()
         if idem_row is not None:
             return row_to_dict(idem_row), "idempotent_hit"
+
+    superseded_target = None
+    if supersedes_id is not None:
+        superseded_target = conn.execute("SELECT * FROM memories WHERE id = ?", (int(supersedes_id),)).fetchone()
+        if superseded_target is None:
+            raise ValueError(f"Memory #{int(supersedes_id)} to supersede not found")
+    elif supersedes_key and str(supersedes_key).strip():
+        superseded_target = conn.execute(
+            "SELECT * FROM memories WHERE key = ?",
+            (str(supersedes_key).strip().lower(),),
+        ).fetchone()
+        if superseded_target is None:
+            raise ValueError(f"Memory key '{supersedes_key}' to supersede not found")
+
+    if superseded_target is not None:
+        st_keys = superseded_target.keys()
+        st_protected = bool(superseded_target["protected"]) if "protected" in st_keys else False
+        st_source = (superseded_target["source_doc"] or "") if "source_doc" in st_keys else ""
+        st_rev = (superseded_target["revision"] or "") if "revision" in st_keys else ""
+        if st_protected and not allow_protected_update:
+            has_new_rev = bool(clean_rev and clean_rev != st_rev)
+            same_source_ok = (not st_source) or (not clean_source) or (clean_source == st_source)
+            if not (has_new_rev and same_source_ok):
+                return {
+                    "blocked": True,
+                    "reason": "protected_memory",
+                    "id": int(superseded_target["id"]),
+                    "key": superseded_target["key"],
+                    "title": superseded_target["title"],
+                    "source_doc": st_source,
+                    "revision": st_rev,
+                }, "blocked_protected"
+
+    sup_id_val = int(superseded_target["id"]) if superseded_target is not None else None
 
     if not respect_tombstones:
         hashes_to_clear = [h for h in (c_hash, t_hash) if h]
@@ -498,18 +586,28 @@ def save_in_conn(
         merged_source = existing_source if clean_source is None else (clean_source or existing_source)
         merged_rev = existing_rev if clean_rev is None else (clean_rev or existing_rev)
         merged_idem = clean_idem or existing_idem
+        merged_sup_id = sup_id_val if (sup_id_val is not None and sup_id_val != row_id) else (
+            existing["supersedes_id"] if "supersedes_id" in existing_keys else None
+        )
+        merged_valid_until = (
+            (existing["valid_until"] if "valid_until" in existing_keys else None)
+            if valid_until is None
+            else clean_valid_until
+        )
         conn.execute(
             """
             UPDATE memories
             SET key = ?, category = ?, scope = ?, title = ?, content = ?,
                 evidence = ?, tags = ?, importance = ?, updated_at = ?, archived_at = NULL,
-                protected = ?, source_doc = ?, revision = ?, idempotency_key = ?
+                protected = ?, source_doc = ?, revision = ?, idempotency_key = ?,
+                supersedes_id = ?, valid_until = ?
             WHERE id = ?
             """,
             (
                 merged_key, cat, clean_scope, clean_title, clean_content,
                 merged_evidence, clean_tags, clean_imp, now,
-                merged_protected, merged_source, merged_rev, merged_idem, row_id,
+                merged_protected, merged_source, merged_rev, merged_idem,
+                merged_sup_id, merged_valid_until, row_id,
             ),
         )
         sync_fts(conn, row_id, merged_key, clean_title, clean_content, clean_tags, cat, merged_evidence)
@@ -620,18 +718,26 @@ def save_in_conn(
                 """
                 INSERT INTO memories(
                     key, category, scope, title, content, evidence, tags, importance,
-                    created_at, updated_at, protected, source_doc, revision, idempotency_key
+                    created_at, updated_at, protected, source_doc, revision, idempotency_key,
+                    supersedes_id, valid_until
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     clean_key, cat, clean_scope, clean_title, clean_content, ev_text, clean_tags, clean_imp,
                     now, now, 1 if protected else 0, clean_source or "", clean_rev or "", clean_idem,
+                    sup_id_val, clean_valid_until,
                 ),
             )
             row_id = int(cur.lastrowid)
             sync_fts(conn, row_id, clean_key, clean_title, clean_content, clean_tags, cat, ev_text)
             action = "created"
+
+    if superseded_target is not None and row_id != int(superseded_target["id"]):
+        conn.execute(
+            "UPDATE memories SET valid_until = COALESCE(valid_until, ?), superseded_by = ?, updated_at = ? WHERE id = ?",
+            (now, row_id, now, int(superseded_target["id"])),
+        )
 
     row = conn.execute("SELECT * FROM memories WHERE id = ?", (row_id,)).fetchone()
     return row_to_dict(row), action
@@ -717,3 +823,72 @@ def query_by_source_in_conn(
         params,
     ).fetchall()
     return [row_to_dict(r) for r in rows]
+
+
+def record_hits_in_conn(
+    conn: sqlite3.Connection,
+    ids: List[int],
+    *,
+    hit_kind: str = "use",
+) -> None:
+    clean = [int(i) for i in ids]
+    if not clean:
+        return
+    now = utc_now_iso()
+    placeholders = ",".join("?" for _ in clean)
+    kind_col = "inject_count" if str(hit_kind).strip().lower() == "inject" else "use_count"
+    conn.execute(
+        f"UPDATE memories SET hit_count = hit_count + 1, {kind_col} = {kind_col} + 1, last_accessed_at = ? "
+        f"WHERE id IN ({placeholders})",
+        [now, *clean],
+    )
+
+
+def get_evolution_chain_in_conn(
+    conn: sqlite3.Connection,
+    *,
+    memory_id: Optional[int] = None,
+    key: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Return the chronological evolution timeline `[earliest, ..., current]` linked via `supersedes_id`/`superseded_by`."""
+    if memory_id is not None:
+        start = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
+    elif key and str(key).strip():
+        start = conn.execute("SELECT * FROM memories WHERE key = ?", (str(key).strip().lower(),)).fetchone()
+    else:
+        raise ValueError("Provide either id or key to inspect evolution history")
+    if start is None:
+        return []
+
+    # Walk backward to earliest ancestor (cycle-safe).
+    visited_back = {int(start["id"])}
+    root = start
+    while True:
+        prev_id = root["supersedes_id"] if "supersedes_id" in root.keys() else None
+        if prev_id is None or int(prev_id) in visited_back:
+            break
+        prev_row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(prev_id),)).fetchone()
+        if prev_row is None:
+            break
+        visited_back.add(int(prev_row["id"]))
+        root = prev_row
+
+    # Walk forward to collect the ordered chain.
+    chain: List[Dict[str, Any]] = []
+    visited_fwd = set()
+    cur = root
+    while cur is not None and int(cur["id"]) not in visited_fwd:
+        cid = int(cur["id"])
+        visited_fwd.add(cid)
+        chain.append(row_to_dict(cur))
+        next_id = cur["superseded_by"] if "superseded_by" in cur.keys() else None
+        next_row = None
+        if next_id is not None:
+            next_row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(next_id),)).fetchone()
+        if next_row is None:
+            next_row = conn.execute(
+                "SELECT * FROM memories WHERE supersedes_id = ? ORDER BY id ASC LIMIT 1",
+                (cid,),
+            ).fetchone()
+        cur = next_row
+    return chain

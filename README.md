@@ -1,6 +1,6 @@
-# Memory Vault — Local-First MCP Agent Memory Engine (`v1.4.1`)
+# Memory Vault — Local-First MCP Agent Memory Engine (`v1.5.0`)
 
-A **zero-dependency**, local-first persistent memory engine for AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any stdio **MCP client**). Built strictly on the Python 3.9+ standard library (`sqlite3` WAL + multi-column FTS5 + `RotatingFileHandler` + loopback HTTP Web UI) — installs in under 3 minutes with zero third-party packages, zero vector-DB ops, and zero extra LLM calls.
+A **zero-dependency**, local-first persistent memory engine for AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, and any stdio **MCP client**). Built strictly on the Python 3.9+ standard library (`sqlite3` WAL + multi-column FTS5 + `RotatingFileHandler` + loopback HTTP Web UI) — installs in under 3 minutes with zero required third-party packages, zero vector-DB ops, and zero extra LLM calls. Opt in to dense semantic recall anytime via `pip install "memory-vault[semantic]"` (`sqlite-vec` / `fastembed`) or the stdlib Ollama client.
 
 ## System Architecture
 
@@ -31,7 +31,7 @@ flowchart TB
 
     subgraph Concurrency["Multi-Process Concurrency & Storage Boundary (lib/db.py)"]
         direction LR
-        TX["PRAGMA journal_mode=WAL (init once)\nPRAGMA foreign_keys=ON\nBEGIN IMMEDIATE Single-Conn Tx"] --> DB[("memories.db\nPRAGMA user_version=5")]
+        TX["PRAGMA journal_mode=WAL (init once)\nPRAGMA foreign_keys=ON\nBEGIN IMMEDIATE Single-Conn Tx"] --> DB[("memories.db\nPRAGMA user_version=6")]
         TX -->|"PID+UUID .tmp +\nos.replace()"| MD["MEMORIES.md\n(Full Mirror)"]
         LOG["lib/logger.py\nRotatingFileHandler JSONL\n5 MB x 2"] -.-> DB
     end
@@ -51,7 +51,8 @@ flowchart TB
 - `memory_vault/observations.py`: SHA-256 tombstone guards and atomic two-stage observation pool state machine.
 - `memory_vault/archive.py`: Cold auto-archiving lifecycle (`★5` exempt), purge/restore, vault stats, and strictly anonymized runtime reports.
 - `memory_vault/mirror.py`: PID+UUID atomic Markdown mirror writes, export path whitelisting, and Markdown rendering.
-- `memory_vault/store.py` (`lib/store.py`): Thin `MemoryStore` facade delegating to `db`, `tokenizer`, `search`, `observations`, `archive`, and `mirror`, with lock-upgrade-safe hit tracking and downward multi-repo parent scope queries.
+- `memory_vault/semantic.py`: Optional zero-import-cost dual-path `Retriever` (`OllamaEmbeddingProvider`, lazy `FastEmbedProvider`, `SqliteVecRetriever` with `sqlite-vec` acceleration + stdlib cosine fallback).
+- `memory_vault/store.py` (`lib/store.py`): Thin `MemoryStore` facade delegating to `db`, `tokenizer`, `search`, `observations`, `archive`, and `mirror`, with lock-upgrade-safe hit separation (`inject_count` / `use_count`), bi-temporal `supersedes_id` / `valid_until` chains, and downward multi-repo parent scope queries.
 - `memory_vault/sidecar.py` + `memory_vault/static/{index.html,style.css,app.js}`: Zero-build loopback Web UI with DNS-rebinding `Host` guard, timing-safe token auth, JSON CSRF guard, `reqSeq` out-of-order polling protection, and 400/500 error separation.
 - `adapters/antigravity/`: Decoupled Antigravity plugin adapter (Lifecycle Hooks, Sidecar manifest, plugin metadata).
 
@@ -126,43 +127,20 @@ chmod +x ./install.sh && ./install.sh
 
 ---
 
-## Pluggable `Reranker` Protocol (Extending to Local ONNX Embedding + RRF)
+## True Dual-Path `Retriever` Protocol (Optional `sqlite-vec` / Ollama Hybrid RRF)
 
-Zero-dependency FTS5 + `BigramDecayReranker` handles exact error codes and technical paraphrases in single-digit milliseconds, while pure zero-lexical-overlap queries remain an inherent ceiling of lexical retrieval (quantified honestly below). To fuse dense semantic embeddings without touching the storage or MCP layers, implement `memory_vault.search.Reranker`:
+Zero-dependency FTS5 + `BigramDecayReranker` handles exact error codes and technical paraphrases in single-digit milliseconds, while pure zero-lexical-overlap queries require dense retrieval that runs **in parallel** with FTS5 (even when FTS5 returns `[]`). Install optional accelerators via `pip install "memory-vault[semantic]"` or use the stdlib Ollama client:
 
 ```python
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence
 from memory_vault import MemoryStore
+from memory_vault.semantic import OllamaEmbeddingProvider, SqliteVecRetriever
 
-class OnnxRrfReranker:
-    """Example: Reciprocal Rank Fusion over FTS5 BM25 rank + local ONNX cosine similarity."""
-    def __init__(self, embed_fn, rrf_k: int = 60) -> None:
-        self.embed = embed_fn
-        self.rrf_k = rrf_k
+retriever = SqliteVecRetriever(OllamaEmbeddingProvider(model="nomic-embed-text"))
+store = MemoryStore(retriever=retriever)
+retriever.backfill(store)
 
-    def rerank(
-        self,
-        query: str,
-        terms: Sequence[str],
-        candidates: List[Dict[str, Any]],
-        *,
-        scopes: Optional[Sequence[str]] = None,
-        now_dt: Optional[datetime] = None,
-    ) -> List[Dict[str, Any]]:
-        if not candidates:
-            return candidates
-        q_vec = self.embed(query)
-        bm25_order = {c["id"]: i + 1 for i, c in enumerate(sorted(candidates, key=lambda x: x["bm25"]))}
-        sem_scores = {c["id"]: float(q_vec @ self.embed(f"{c['title']} {c['content']}")) for c in candidates}
-        sem_order = {cid: i + 1 for i, (cid, _) in enumerate(sorted(sem_scores.items(), key=lambda kv: kv[1], reverse=True))}
-        for c in candidates:
-            cid = c["id"]
-            c["rank_score"] = 1.0 / (self.rrf_k + bm25_order[cid]) + 1.0 / (self.rrf_k + sem_order[cid])
-        candidates.sort(key=lambda r: r["rank_score"], reverse=True)
-        return candidates
-
-# store = MemoryStore(reranker=OnnxRrfReranker(my_onnx_embed))
+# Pure zero-overlap semantic queries now fuse alongside FTS5 via Reciprocal Rank Fusion (RRF).
+hits = store.search("线上跑批任务每天凌晨总是提前整整八个小时触发", drop_stopwords=True)
 ```
 
 ---
@@ -175,11 +153,11 @@ Full reproducible methodology and raw JSON: **[benchmarks/STRESS_AND_EVAL.md](./
 
 | Scale / Workload | P50 | P95 | P99 | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| In-engine `search()` — **100** memories | **2.04 ms** | 2.77 ms | 2.86 ms | Multi-column FTS5, zero per-hit re-tokenization |
-| In-engine `search()` — **1,000** memories | **3.29 ms** | 4.67 ms | 4.96 ms | 100 queries per scale |
-| In-engine `search()` — **10,000** memories | **9.40 ms** | 25.23 ms | 28.47 ms | Sub-10ms P50 at 10k scale |
-| Subprocess Hook cold start (`1,000` vault) | **114–129 ms** | 119–172 ms | — | >90% is Python interpreter startup, not engine query |
-| **16-process** concurrent R/W (`336 ops`) | **517.8 ops/s** | — | — | **0** `database is locked`, **0** errors (WAL + `BEGIN IMMEDIATE`) |
+| In-engine `search()` — **100** memories | **2.67 ms** | 4.42 ms | 4.91 ms | Multi-column FTS5, zero per-hit re-tokenization |
+| In-engine `search()` — **1,000** memories | **5.05 ms** | 7.81 ms | 8.89 ms | 100 queries per scale |
+| In-engine `search()` — **10,000** memories | **11.85 ms** | 29.63 ms | 33.74 ms | 100 queries per scale |
+| Subprocess Hook cold start (`1,000` vault) | **173–197 ms** | 224–248 ms | — | >90% is Python interpreter startup, not engine query |
+| **16-process** concurrent R/W (`336 ops`) | **380.2 ops/s** | — | — | **0** `database is locked`, **0** errors (WAL + `BEGIN IMMEDIATE`) |
 
 ### 2. 200-Query Hold-Out Blind Set (Decoupled from `lib/facets.py` Rules)
 
@@ -187,9 +165,9 @@ Full reproducible methodology and raw JSON: **[benchmarks/STRESS_AND_EVAL.md](./
 | :--- | :---: | :---: | :---: | :--- |
 | Exact error codes & CLI signatures (`40` pos) | **100.0%** | **1.000** | — | Primary coding/debugging strength |
 | Chinese paraphrases (`40` pos) | **100.0%** | **0.988** | — | CJK bigram + weighted technical identifiers |
-| Negation & contrast (`20` pos / `20` neg) | **100.0%** | **1.000** | **40.0%** (8/20) | Lexical search matches negated anchor terms (e.g. "Nginx 以外") |
-| Pure abstract zero-lexical-overlap (`40` pos) | **87.5%** | **0.735** | — | Honest lexical ceiling; solvable via `Reranker` ONNX+RRF |
-| Generic conversational chatter (`40` neg) | — | — | **7.5%** (3/40) | Low noise under 2-tier PreInvocation gating |
+| Negation & contrast (`20` pos / `20` neg) | **100.0%** | **1.000** | **0.0%** (0/20) | Down from 40.0% via negation filter + CJK dedup + cross-stack guard |
+| Pure abstract zero-lexical-overlap (`40` pos) | **87.5%** | **0.735** | — | Lexical ceiling; solved via dual-path `Retriever` + `semantic.py` |
+| Generic conversational chatter (`40` neg) | — | — | **0.0%** (0/40) | Down from 7.5% under tightened 2-tier PreInvocation gating |
 
 ---
 

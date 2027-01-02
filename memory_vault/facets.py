@@ -85,7 +85,7 @@ CANONICAL_FACETS: List[Tuple[str, str, str, List[str], re.Pattern[str]]] = [
         "回答保持简洁直给",
         "用户偏好精简直接的表达，先给结论和核心干货，避免冗长客套与废话。",
         ["style", "concise"],
-        re.compile(r"(?:精简|简洁|简短|别废话|少废话|长话短说|直接给结论|别长篇大论|言简意赅|\b(?:concise|brief|tl;dr|keep it short|shorter)\b)", re.IGNORECASE),
+        re.compile(r"(?:(?<!过于)(?<!太)(?<!不要)(?<!别)(?:精简|简洁|简短)|别废话|少废话|长话短说|直接给结论|别长篇大论|言简意赅|\b(?:concise|brief|tl;dr|keep it short|shorter)\b)", re.IGNORECASE),
     ),
     (
         "pref.style.chinese_comments",
@@ -161,7 +161,7 @@ CANONICAL_FACETS: List[Tuple[str, str, str, List[str], re.Pattern[str]]] = [
 
 # Soft recurring preference indicators (routed to observation pool, never single-turn formal save).
 IMPLICIT_PREF_RE = re.compile(
-    r"(?:以后|平时|默认|一律|统一|我习惯|我偏好|不喜欢|喜欢用|别再|不要再|不要每次|别每次|尽量别|"
+    r"(?:(?<!读完)(?<!看完)(?<!写完)(?<!改完)以后(?!再说|再看|再定|再聊|吗)|平时|默认|一律|统一|我习惯|我偏好|不喜欢|喜欢用|别再|(?<!要)不要再|不要每次|别每次|尽量别|"
     r"\b(?:i prefer|prefer using|my style|i usually|by default|don't ever|always use|never use)\b)",
     re.IGNORECASE,
 )

@@ -19,10 +19,12 @@ from memory_vault.archive import (
 )
 from memory_vault.db import (
     delete_in_conn,
+    get_evolution_chain_in_conn,
     init_schema,
     open_connection,
     promote_in_conn,
     query_by_source_in_conn,
+    record_hits_in_conn,
     row_to_dict,
     save_in_conn,
     sync_fts,
@@ -46,7 +48,9 @@ from memory_vault.search import (
     DEFAULT_RERANKER,
     BigramDecayReranker,
     Reranker,
+    Retriever,
     find_similar_in_conn,
+    hybrid_search_in_conn,
     list_memories_in_conn,
     search_in_conn,
     select_startup_bundle,
@@ -85,11 +89,13 @@ class MemoryStore:
         db_path: Optional[Path] = None,
         auto_mirror: bool = True,
         reranker: Optional[Reranker] = None,
+        retriever: Optional[Retriever] = None,
     ) -> None:
         self.db_path = Path(db_path).expanduser().resolve() if db_path else get_db_path()
         self.mirror_path = self.db_path.parent / "MEMORIES.md"
         self.auto_mirror = auto_mirror
         self.reranker: Reranker = reranker or DEFAULT_RERANKER
+        self.retriever: Optional[Retriever] = retriever
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -153,17 +159,26 @@ class MemoryStore:
                 mirror_path=str(self.mirror_path),
             )
 
-    def _record_hits(self, ids: Sequence[int]) -> None:
-        clean = [int(i) for i in ids]
-        if not clean:
+    def _record_hits(self, ids: Sequence[int], *, hit_kind: str = "use") -> None:
+        if not ids:
             return
-        now = utc_now_iso()
-        placeholders = ",".join("?" for _ in clean)
         with self._connect(immediate=True) as conn:
-            conn.execute(
-                f"UPDATE memories SET hit_count = hit_count + 1, last_accessed_at = ? WHERE id IN ({placeholders})",
-                [now, *clean],
-            )
+            record_hits_in_conn(conn, [int(i) for i in ids], hit_kind=hit_kind)
+
+    def _sync_retriever_upsert(self, conn: sqlite3.Connection, mem: Optional[Dict[str, Any]]) -> None:
+        if self.retriever is None or mem is None or "id" not in mem:
+            return
+        hook = getattr(self.retriever, "on_upsert", None)
+        if callable(hook):
+            hook(conn, mem)
+
+    def _sync_retriever_delete(self, conn: sqlite3.Connection, memory_ids: Sequence[int]) -> None:
+        if self.retriever is None:
+            return
+        hook = getattr(self.retriever, "on_delete", None)
+        if callable(hook):
+            for mid in memory_ids:
+                hook(conn, int(mid))
 
     # --- Vault metadata ---
 
@@ -226,6 +241,8 @@ class MemoryStore:
                 promote_threshold=promote_threshold,
                 importance=importance,
             )
+            if promoted_mem is not None:
+                self._sync_retriever_upsert(conn, promoted_mem)
         if promoted_mem is not None:
             self._refresh_mirror_safe()
         return response
@@ -308,6 +325,9 @@ class MemoryStore:
         revision: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         allow_protected_update: bool = False,
+        supersedes_id: Optional[int] = None,
+        supersedes_key: Optional[str] = None,
+        valid_until: Optional[str] = None,
     ) -> Tuple[Dict[str, Any], str]:
         cat = (category or "").strip().lower()
         if cat not in VALID_CATEGORIES:
@@ -363,24 +383,16 @@ class MemoryStore:
         with self._connect(immediate=True) as conn:
             result, action = self._save_in_conn(
                 conn,
-                category=cat,
-                title=clean_title,
-                content=clean_content,
-                scope=scope,
-                key=key,
-                memory_id=memory_id,
-                tags=tags,
-                importance=importance,
-                evidence=evidence,
-                respect_tombstones=respect_tombstones,
-                on_similar=on_similar,
-                similarity_threshold=similarity_threshold,
-                protected=protected,
-                source_doc=source_doc,
-                revision=revision,
-                idempotency_key=idempotency_key,
+                category=cat, title=clean_title, content=clean_content, scope=scope, key=key,
+                memory_id=memory_id, tags=tags, importance=importance, evidence=evidence,
+                respect_tombstones=respect_tombstones, on_similar=on_similar,
+                similarity_threshold=similarity_threshold, protected=protected,
+                source_doc=source_doc, revision=revision, idempotency_key=idempotency_key,
                 allow_protected_update=allow_protected_update,
+                supersedes_id=supersedes_id, supersedes_key=supersedes_key, valid_until=valid_until,
             )
+            if action in ("created", "updated", "merged"):
+                self._sync_retriever_upsert(conn, result)
 
         if action in ("created", "updated", "merged"):
             self._refresh_mirror_safe()
@@ -389,6 +401,7 @@ class MemoryStore:
     def promote(self, *, memory_id: int, importance: int = 4) -> Optional[Dict[str, Any]]:
         with self._connect(immediate=True) as conn:
             res = promote_in_conn(conn, memory_id=memory_id, importance=importance)
+            self._sync_retriever_upsert(conn, res)
         if res is not None:
             self._refresh_mirror_safe()
         return res
@@ -403,16 +416,18 @@ class MemoryStore:
     ) -> Optional[Dict[str, Any]]:
         with self._connect(immediate=True) as conn:
             deleted = delete_in_conn(
-                conn,
-                add_tombstone_fn=add_tombstone_in_conn,
-                memory_id=memory_id,
-                key=key,
-                forget=forget,
-                force=force,
+                conn, add_tombstone_fn=add_tombstone_in_conn,
+                memory_id=memory_id, key=key, forget=forget, force=force,
             )
+            if deleted is not None:
+                self._sync_retriever_delete(conn, [deleted["id"]])
         if deleted is not None:
             self._refresh_mirror_safe()
         return deleted
+
+    def get_evolution_chain(self, *, memory_id: Optional[int] = None, key: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._connect() as conn:
+            return get_evolution_chain_in_conn(conn, memory_id=memory_id, key=key)
 
     def query_by_source(
         self,
@@ -440,6 +455,7 @@ class MemoryStore:
     def unarchive(self, *, memory_id: Optional[int] = None, key: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._connect(immediate=True) as conn:
             res = unarchive_in_conn(conn, memory_id=memory_id, key=key)
+            self._sync_retriever_upsert(conn, res)
         if res is not None:
             self._refresh_mirror_safe()
         return res
@@ -476,12 +492,10 @@ class MemoryStore:
     ) -> Dict[str, Any]:
         with self._connect(immediate=True) as conn:
             res = purge_archived_in_conn(
-                conn,
-                memory_id=memory_id,
-                older_than_days=older_than_days,
-                forget=forget,
-                now_dt=now_dt,
+                conn, memory_id=memory_id, older_than_days=older_than_days, forget=forget, now_dt=now_dt,
             )
+            if res["purged_ids"]:
+                self._sync_retriever_delete(conn, res["purged_ids"])
         if res["purged_count"] > 0:
             self._refresh_mirror_safe()
         return res
@@ -494,6 +508,7 @@ class MemoryStore:
         ids: Optional[Sequence[int]] = None,
         keys: Optional[Sequence[str]] = None,
         record_hits: bool = True,
+        hit_kind: str = "use",
         include_archived: bool = True,
     ) -> List[Dict[str, Any]]:
         clean_ids = [int(i) for i in (ids or [])]
@@ -522,7 +537,7 @@ class MemoryStore:
             items = [self._row_to_dict(r) for r in rows]
 
         if record_hits and items:
-            self._record_hits([it["id"] for it in items])
+            self._record_hits([it["id"] for it in items], hit_kind=hit_kind)
         return items
 
     def list_memories(
@@ -536,20 +551,15 @@ class MemoryStore:
         only_auto: bool = False,
         include_archived: bool = False,
         only_archived: bool = False,
+        include_superseded: bool = False,
         limit: Optional[int] = 30,
     ) -> List[Dict[str, Any]]:
         with self._connect() as conn:
             return list_memories_in_conn(
-                conn,
-                category=category,
-                scopes=scopes,
-                include_global=include_global,
-                include_child_scopes=include_child_scopes,
-                min_importance=min_importance,
-                only_auto=only_auto,
-                include_archived=include_archived,
-                only_archived=only_archived,
-                limit=limit,
+                conn, category=category, scopes=scopes, include_global=include_global,
+                include_child_scopes=include_child_scopes, min_importance=min_importance,
+                only_auto=only_auto, include_archived=include_archived,
+                only_archived=only_archived, include_superseded=include_superseded, limit=limit,
             )
 
     def search(
@@ -564,26 +574,32 @@ class MemoryStore:
         drop_stopwords: bool = False,
         exclude_ids: Optional[Iterable[int]] = None,
         include_archived: bool = False,
+        include_superseded: bool = False,
         record_hits: bool = True,
+        hit_kind: str = "use",
         reranker: Optional[Reranker] = None,
+        retriever: Optional[Retriever] = None,
     ) -> List[Dict[str, Any]]:
+        active_retriever = retriever if retriever is not None else self.retriever
         with self._connect() as conn:
-            results = search_in_conn(
-                conn,
-                query,
-                category=category,
-                scopes=scopes,
-                include_global=include_global,
-                include_child_scopes=include_child_scopes,
-                limit=limit,
-                drop_stopwords=drop_stopwords,
-                exclude_ids=exclude_ids,
-                include_archived=include_archived,
-                record_hits=False,
-                reranker=reranker or self.reranker,
-            )
+            if active_retriever is not None:
+                results = hybrid_search_in_conn(
+                    conn, query, retriever=active_retriever, category=category, scopes=scopes,
+                    include_global=include_global, include_child_scopes=include_child_scopes,
+                    limit=limit, drop_stopwords=drop_stopwords, exclude_ids=exclude_ids,
+                    include_archived=include_archived, include_superseded=include_superseded,
+                    reranker=reranker or self.reranker,
+                )
+            else:
+                results = search_in_conn(
+                    conn, query, category=category, scopes=scopes, include_global=include_global,
+                    include_child_scopes=include_child_scopes, limit=limit,
+                    drop_stopwords=drop_stopwords, exclude_ids=exclude_ids,
+                    include_archived=include_archived, include_superseded=include_superseded,
+                    record_hits=False, reranker=reranker or self.reranker,
+                )
         if record_hits and results:
-            self._record_hits([r["id"] for r in results])
+            self._record_hits([r["id"] for r in results], hit_kind=hit_kind)
         return results
 
     def get_startup_bundle(
@@ -648,6 +664,7 @@ __all__ = [
     "BigramDecayReranker",
     "MemoryStore",
     "Reranker",
+    "Retriever",
     "VALID_CATEGORIES",
     "contains_secret",
     "content_hash",

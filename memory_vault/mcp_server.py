@@ -135,6 +135,18 @@ TOOLS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "Explicit override to allow updating a protected memory without a new revision.",
                 },
+                "supersedes_id": {
+                    "type": "integer",
+                    "description": "Optional ID of an older memory that this write supersedes (sets valid_until/superseded_by on old row).",
+                },
+                "supersedes_key": {
+                    "type": "string",
+                    "description": "Optional semantic key of an older memory that this write supersedes.",
+                },
+                "valid_until": {
+                    "type": "string",
+                    "description": "Optional ISO UTC expiry timestamp marking when this memory stopped being valid.",
+                },
             },
             "required": ["category", "title", "content"],
         },
@@ -157,6 +169,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "List of semantic keys to fetch in full.",
+                },
+                "include_history": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, also return chronological evolution chains (supersedes/superseded_by) for matched memories.",
                 },
             },
         },
@@ -188,6 +205,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Whether to include global memories when `scope` is set.",
+                },
+                "include_superseded": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, include historical superseded/expired memories.",
                 },
                 "compact": {
                     "type": "boolean",
@@ -245,6 +267,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "If true, list only archived (cold) memories.",
+                },
+                "include_superseded": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, include historical superseded/expired memories.",
                 },
                 "source_doc": {
                     "type": "string",
@@ -474,6 +501,9 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             revision=args.get("revision"),
             idempotency_key=args.get("idempotency_key"),
             allow_protected_update=bool(args.get("allow_protected_update", False)),
+            supersedes_id=int(args["supersedes_id"]) if args.get("supersedes_id") is not None else None,
+            supersedes_key=args.get("supersedes_key"),
+            valid_until=args.get("valid_until"),
         )
         payload: Dict[str, Any] = {"action": action, "memory": record}
         if action in ("created", "updated", "merged") and isinstance(record, dict) and "id" in record:
@@ -513,7 +543,14 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             keys=args.get("keys"),
             record_hits=True,
         )
-        return _tool_text(json.dumps({"count": len(items), "memories": items}, ensure_ascii=False, indent=2))
+        resp: Dict[str, Any] = {"count": len(items), "memories": items}
+        if args.get("include_history"):
+            chains: Dict[str, List[Dict[str, Any]]] = {}
+            for m in items:
+                label = m.get("key") or str(m["id"])
+                chains[label] = store.get_evolution_chain(memory_id=int(m["id"]))
+            resp["evolution_chains"] = chains
+        return _tool_text(json.dumps(resp, ensure_ascii=False, indent=2))
 
     if name == "memory_search":
         scopes = [args["scope"]] if args.get("scope") else None
@@ -522,6 +559,7 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             category=args.get("category"),
             scopes=scopes,
             include_global=bool(args.get("include_global", True)),
+            include_superseded=bool(args.get("include_superseded", False)),
             limit=int(args.get("limit", 8)),
             drop_stopwords=False,
             record_hits=True,
@@ -560,6 +598,7 @@ def _handle_tool_call(store: MemoryStore, name: str, args: Dict[str, Any]) -> Di
             only_auto=bool(args.get("only_auto", False)),
             include_archived=bool(args.get("include_archived", False)),
             only_archived=bool(args.get("only_archived", False)),
+            include_superseded=bool(args.get("include_superseded", False)),
             limit=int(args.get("limit", 30)),
         )
         return _tool_text(json.dumps({"count": len(results), "memories": results}, ensure_ascii=False, indent=2))

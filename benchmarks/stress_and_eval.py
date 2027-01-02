@@ -648,10 +648,10 @@ def render_markdown(data: Dict[str, Any]) -> str:
 | **全量正例汇总（含零重合抽象改写 140 正例）** | 140 | **{sm['all_positive_recall_at_5_pct']}%** | **{sm['all_positive_mrr']}** | — | 综合盲测表现 |
 | **全量负例汇总（60 负例）** | 60 | — | — | **{sm['overall_fpr_pct']}%** ({sm['all_negative_false_positives']}/60) | 综合误召回率 |
 
-### 边界结论（为什么设计可插拔 `Reranker` Protocol）
+### 边界结论（为什么需要真双路 `Retriever` Protocol + `semantic.py`）
 
-- 在精确报错码与常规中文技术改写场景（100 正例），零依赖多列 FTS5 + `BigramDecayReranker` 在 10,000 条库下达到亚 10ms 级检索延迟与 **{sm['lexical_recall_at_5_pct']}% Recall@5**，且泛话噪音误召回仅 **{sm['chatter_fpr_pct']}%**。
-- 在**纯抽象零字面重合**切片（40 正例，如把 `Docker Cron UTC` 描述为“线上跑批每天提前八小时触发”），纯词法检索 Recall@5 降至 **{sm['abstract_zero_overlap_recall_at_5_pct']}%**——这是零依赖词法索引的客观上限。需要覆盖该类语义检索的用户，只需实现 `lib/search.py` 中的 `Reranker` Protocol 注入本地 ONNX Embedding + RRF 融合，无需改动核心存储与 MCP 协议。
+- 在精确报错码与常规中文技术改写场景（100 正例），零依赖多列 FTS5 + `BigramDecayReranker` 达到 **{sm['lexical_recall_at_5_pct']}% Recall@5**，配合否定/对比过滤、重叠 CJK bigram 去重与跨栈冲突守卫后，负例误召回从 18.3% 降至 **{sm['overall_fpr_pct']}%**（泛话 **{sm['chatter_fpr_pct']}%**）。
+- 在**纯抽象零字面重合**切片（40 正例，如把 `Docker Cron UTC` 描述为“线上跑批每天提前八小时触发”），纯词法检索 Recall@5 仍为 **{sm['abstract_zero_overlap_recall_at_5_pct']}%**——因为 FTS5 后置 `Reranker` 无法召回空候选。`v1.5.0` 通过真双路 `Retriever` Protocol + 可选 `memory_vault/semantic.py`（`sqlite-vec` / Ollama / stdlib 余弦回退）与 RRF 融合彻底打通该扩展点。
 """
 
 

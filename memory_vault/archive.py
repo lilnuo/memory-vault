@@ -82,7 +82,11 @@ def auto_archive_stale_in_conn(
     candidates: List[Dict[str, Any]] = []
 
     rows = conn.execute(
-        "SELECT * FROM memories WHERE archived_at IS NULL AND importance < 4 AND hit_count = 0 AND protected = 0 ORDER BY updated_at ASC"
+        "SELECT * FROM memories "
+        "WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL "
+        "AND importance < 4 AND protected = 0 "
+        "AND use_count = 0 AND (hit_count = 0 OR inject_count >= hit_count) "
+        "ORDER BY updated_at ASC"
     ).fetchall()
     for row in rows:
         imp = int(row["importance"])
@@ -172,10 +176,16 @@ def stats_in_conn(
     db_path: Path,
     mirror_path: Path,
 ) -> Dict[str, Any]:
-    total = conn.execute("SELECT COUNT(*) FROM memories WHERE archived_at IS NULL").fetchone()[0]
+    total = conn.execute(
+        "SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL"
+    ).fetchone()[0]
     archived_count = conn.execute("SELECT COUNT(*) FROM memories WHERE archived_at IS NOT NULL").fetchone()[0]
+    superseded_count = conn.execute(
+        "SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND (superseded_by IS NOT NULL OR valid_until IS NOT NULL)"
+    ).fetchone()[0]
     auto_count = conn.execute(
-        "SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND (',' || tags || ',') LIKE '%,auto-captured,%'"
+        "SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL "
+        "AND (',' || tags || ',') LIKE '%,auto-captured,%'"
     ).fetchone()[0]
     observing_count = conn.execute(
         "SELECT COUNT(*) FROM observations WHERE status = 'observing'"
@@ -184,19 +194,22 @@ def stats_in_conn(
     by_cat = {
         r["category"]: r["cnt"]
         for r in conn.execute(
-            "SELECT category, COUNT(*) AS cnt FROM memories WHERE archived_at IS NULL GROUP BY category"
+            "SELECT category, COUNT(*) AS cnt FROM memories "
+            "WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL GROUP BY category"
         ).fetchall()
     }
     by_scope = {
         r["scope"]: r["cnt"]
         for r in conn.execute(
-            "SELECT scope, COUNT(*) AS cnt FROM memories WHERE archived_at IS NULL GROUP BY scope"
+            "SELECT scope, COUNT(*) AS cnt FROM memories "
+            "WHERE archived_at IS NULL AND superseded_by IS NULL AND valid_until IS NULL GROUP BY scope"
         ).fetchall()
     }
     return {
         "total": total,
         "archived_count": archived_count,
-        "total_including_archived": total + archived_count,
+        "superseded_count": superseded_count,
+        "total_including_archived": total + archived_count + superseded_count,
         "auto_captured": auto_count,
         "observing_count": observing_count,
         "tombstone_count": tombstones,

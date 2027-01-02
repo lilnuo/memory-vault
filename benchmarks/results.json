@@ -183,8 +183,8 @@
     }
   ],
   "hook_latency_ms_median": {
-    "SessionStart": 160.2,
-    "PreInvocation": 147.9,
-    "Stop_async_detach": 145.3
+    "SessionStart": 153.8,
+    "PreInvocation": 153.3,
+    "Stop_async_detach": 138.0
   }
 }

@@ -7,7 +7,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, List, Optional, Sequence
+from typing import Any, List, Optional, Sequence, Set
 
 VALID_CATEGORIES = ("preference", "pitfall", "decision", "context")
 
@@ -71,7 +71,21 @@ GENERIC_CONTEXT_TERMS = {
     "配置", "环境", "测试", "日志", "脚本", "报错", "错误", "失败", "修复",
     "解决", "默认", "自动", "手动", "本地", "后台", "调用", "用量", "记忆",
     "偏好", "踩坑", "规则", "插件", "面板", "方案",
+    "failed", "verify", "state", "status", "sidecar", "tcp", "pass", "passes", "cleanly",
+    "生效", "不生", "找不", "不到", "无法", "异常", "泄漏", "泄露", "时文",
 }
+
+# Bilingual negation / exclusion patterns used to filter negated anchor terms in auto-recall.
+CH_NEG_PREFIX_RE = re.compile(
+    r"(?:不是|并非|别用|不要用|不用|除了)\s*([A-Za-z0-9_.+\-]{2,28}|[\u4e00-\u9fff]{2,6})"
+)
+CH_NEG_SUFFIX_RE = re.compile(
+    r"([A-Za-z0-9_.+\-]{2,28}|[\u4e00-\u9fff]{2,6})\s*(?:以外|之外)"
+)
+EN_NEG_PREFIX_RE = re.compile(
+    r"\b(?:not|except|without|instead\s+of|other\s+than|apart\s+from)\s+([A-Za-z0-9_.+\-]{2,28})",
+    re.IGNORECASE,
+)
 
 
 def get_db_path() -> Path:
@@ -261,6 +275,72 @@ def extract_query_terms(query: str, drop_stopwords: bool = False) -> List[str]:
 def quote_fts_term(term: str) -> str:
     escaped = term.replace('"', '""')
     return f'"{escaped}"'
+
+
+def extract_negated_terms(query: str) -> Set[str]:
+    """Extract normalized tokens that appear inside explicit negation/exclusion phrases."""
+    text = str(query or "")
+    if not text:
+        return set()
+    negated: Set[str] = set()
+    for pat in (CH_NEG_PREFIX_RE, CH_NEG_SUFFIX_RE, EN_NEG_PREFIX_RE):
+        for match in pat.finditer(text):
+            span = (match.group(1) or "").strip()
+            if not span:
+                continue
+            for tok in extract_query_terms(span, drop_stopwords=True):
+                negated.add(tok)
+    return negated
+
+
+def count_independent_terms(terms: Sequence[str], query: str = "") -> int:
+    """Count independent matched concepts by merging overlapping adjacent CJK bigrams.
+
+    Prevents a single 3-char Chinese phrase (e.g. `找不到` -> `['找不', '不到']` or
+    `器内存` -> `['器内', '内存']`) from falsely counting as 2 independent domain terms.
+    """
+    _ = query  # reserved for callers passing raw query context
+    if not terms:
+        return 0
+    ascii_terms: Set[str] = set()
+    cjk_bigrams: List[str] = []
+    other_terms: Set[str] = set()
+
+    for raw in terms:
+        t = str(raw or "").strip()
+        if not t:
+            continue
+        if t.isascii():
+            ascii_terms.add(t)
+        elif len(t) == 2 and CJK_RE.match(t[0]) and CJK_RE.match(t[1]):
+            if t not in cjk_bigrams:
+                cjk_bigrams.append(t)
+        else:
+            other_terms.add(t)
+
+    # Union-find / connected components for overlapping CJK bigrams (a[1] == b[0] or b[1] == a[0]).
+    n = len(cjk_bigrams)
+    if n == 0:
+        return len(ascii_terms) + len(other_terms)
+    visited = [False] * n
+    clusters = 0
+    for i in range(n):
+        if visited[i]:
+            continue
+        clusters += 1
+        stack = [i]
+        visited[i] = True
+        while stack:
+            cur = stack.pop()
+            a = cjk_bigrams[cur]
+            for j in range(n):
+                if visited[j]:
+                    continue
+                b = cjk_bigrams[j]
+                if a[1] == b[0] or b[1] == a[0]:
+                    visited[j] = True
+                    stack.append(j)
+    return len(ascii_terms) + len(other_terms) + clusters
 
 
 def format_memories_for_injection(memories: Sequence[dict], heading: str) -> str:

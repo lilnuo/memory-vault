@@ -4,48 +4,48 @@
     "scale_latency": {
       "100": {
         "memories": 100,
-        "seed_ms": 20.3,
+        "seed_ms": 24.6,
         "queries": 100,
-        "p50_ms": 2.04,
-        "p95_ms": 2.77,
-        "p99_ms": 2.86,
-        "mean_ms": 2.14
+        "p50_ms": 2.67,
+        "p95_ms": 4.42,
+        "p99_ms": 4.91,
+        "mean_ms": 2.87
       },
       "1000": {
         "memories": 1000,
-        "seed_ms": 120.8,
+        "seed_ms": 151.0,
         "queries": 100,
-        "p50_ms": 3.29,
-        "p95_ms": 4.67,
-        "p99_ms": 4.96,
-        "mean_ms": 3.44
+        "p50_ms": 5.05,
+        "p95_ms": 7.81,
+        "p99_ms": 8.89,
+        "mean_ms": 5.31
       },
       "10000": {
         "memories": 10000,
-        "seed_ms": 1245.1,
+        "seed_ms": 1590.4,
         "queries": 100,
-        "p50_ms": 9.4,
-        "p95_ms": 25.23,
-        "p99_ms": 28.47,
-        "mean_ms": 11.47
+        "p50_ms": 11.85,
+        "p95_ms": 29.63,
+        "p99_ms": 33.74,
+        "mean_ms": 14.0
       }
     },
     "hook_cold_start_ms": {
       "vault_size": 1000,
       "runs": 7,
-      "SessionStart_p50_ms": 127.8,
-      "SessionStart_p95_ms": 172.03,
-      "PreInvocation_p50_ms": 129.32,
-      "PreInvocation_p95_ms": 134.77,
-      "Stop_async_p50_ms": 114.52,
-      "Stop_async_p95_ms": 119.44
+      "SessionStart_p50_ms": 196.63,
+      "SessionStart_p95_ms": 238.57,
+      "PreInvocation_p50_ms": 183.13,
+      "PreInvocation_p95_ms": 248.33,
+      "Stop_async_p50_ms": 173.58,
+      "Stop_async_p95_ms": 224.66
     },
     "concurrency_16p": {
       "processes": 16,
       "ops_per_process": 21,
       "total_ops": 336,
-      "elapsed_sec": 0.649,
-      "aggregate_qps": 517.8,
+      "elapsed_sec": 0.884,
+      "aggregate_qps": 380.2,
       "lock_conflicts": 0,
       "other_errors": 0,
       "promoted_observations": 1
@@ -73,8 +73,8 @@
         "recall_at_5_pct": 100.0,
         "mrr": 1.0,
         "negative_queries": 20,
-        "false_positives": 8,
-        "fpr_pct": 40.0
+        "false_positives": 0,
+        "fpr_pct": 0.0
       },
       "abstract_zero_overlap": {
         "queries": 40,
@@ -85,8 +85,8 @@
       "generic_chatter_noise": {
         "queries": 40,
         "negative_queries": 40,
-        "false_positives": 3,
-        "fpr_pct": 7.5
+        "false_positives": 0,
+        "fpr_pct": 0.0
       }
     },
     "summary": {
@@ -99,9 +99,9 @@
       "abstract_zero_overlap_recall_at_5_pct": 87.5,
       "abstract_zero_overlap_mrr": 0.735,
       "all_negative_queries": 60,
-      "all_negative_false_positives": 11,
-      "overall_fpr_pct": 18.3,
-      "chatter_fpr_pct": 7.5
+      "all_negative_false_positives": 0,
+      "overall_fpr_pct": 0.0,
+      "chatter_fpr_pct": 0.0
     }
   }
 }
