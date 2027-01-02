@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from memory_vault import MemoryStore, __version__
-from memory_vault.reflect import (
+from memory_vault import MemoryStore, __version__  # noqa: E402
+from memory_vault.reflect import (  # noqa: E402
     ReflectConfig,
     apply_reflected_items,
     reflect_config_from_env,
@@ -494,6 +494,23 @@ class TestV160EcosystemAndReflect(unittest.TestCase):
             "AUTO_PITFALL_IMPORTANCE",
         ):
             self.assertTrue(hasattr(bg_collect, attr), f"missing re-export: {attr}")
+
+    def test_pyproject_toml_structure_valid(self) -> None:
+        raw = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        # Structural check for Python 3.9/3.10 where tomllib is absent.
+        proj_idx = raw.index("[project]")
+        opt_idx = raw.index("[project.optional-dependencies]")
+        cls_idx = raw.index("classifiers = [")
+        self.assertGreater(cls_idx, proj_idx)
+        self.assertLess(cls_idx, opt_idx, "classifiers must appear under [project], not [project.optional-dependencies]")
+
+        if sys.version_info >= (3, 11):
+            import tomllib
+
+            data = tomllib.loads(raw)
+            self.assertEqual(data["project"]["dependencies"], [])
+            self.assertIn("classifiers", data["project"])
+            self.assertEqual(list(data["project"]["optional-dependencies"].keys()), ["semantic"])
 
 
 if __name__ == "__main__":

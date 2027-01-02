@@ -11,12 +11,6 @@ license = { file = "LICENSE" }
 requires-python = ">=3.9"
 dependencies = []
 keywords = ["mcp", "memory", "sqlite", "fts5", "sqlite-vec", "ai-agent", "antigravity", "claude-code", "cursor"]
-
-[project.optional-dependencies]
-semantic = [
-    "sqlite-vec>=0.1.6",
-    "fastembed>=0.3.0",
-]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -27,6 +21,12 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Libraries",
+]
+
+[project.optional-dependencies]
+semantic = [
+    "sqlite-vec>=0.1.6",
+    "fastembed>=0.3.0",
 ]
 
 [project.scripts]

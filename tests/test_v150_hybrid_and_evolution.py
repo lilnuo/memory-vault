@@ -106,6 +106,7 @@ class SchemaV6AndEvolutionTests(TempVaultMixin, unittest.TestCase):
         conn.close()
 
         migrated = MemoryStore(db_path=v5_db, auto_mirror=False)
+        self.assertEqual(migrated.stats()["total"], 1)
         with sqlite3.connect(str(v5_db)) as c:
             uv = c.execute("PRAGMA user_version;").fetchone()[0]
             cols = {r[1] for r in c.execute("PRAGMA table_info(memories)").fetchall()}
